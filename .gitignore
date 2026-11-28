@@ -8,3 +8,4 @@ __pycache__/
 
 bridge/logs/
 bridge/dlq.jsonl
+data/mule_activity.jsonl

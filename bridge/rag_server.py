@@ -1,9 +1,20 @@
-﻿import json
+﻿"""Mule local RAG + bus console on 127.0.0.1:8765.
+
+GET  /api/search?q=, /api/index, /api/logs?limit=   notes / docs, the index manifest, and the activity log (data/mule_activity.jsonl,
+                                                    newest last, trimmed to MAX_ACTIVITY lines) with recent notes and the bridge DLQ tail
+POST /api/write, /api/delete, /api/dedupe, /api/bus
+Browsers: only this console, the Bedrock Forge workbench / Cora daemon (:8770 / :8771) and Chrome extensions may call it (other origins get 403),
+so a random web page cannot read or write your notes.
+"""
+import json
+import os
 import sqlite3
 import subprocess
 import sys
+import threading
+from collections import deque
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -13,17 +24,37 @@ DB_PATH = REPO_ROOT / "rag" / "workspace_rag.db"
 ACTIVITY_LOG_PATH = REPO_ROOT / "data" / "mule_activity.jsonl"
 HOST = "127.0.0.1"
 PORT = 8765
+MAX_ACTIVITY = 2000                       # lines kept in mule_activity.jsonl
+MAX_LOG_LIMIT = 200
+ALLOWED_ORIGINS = {f"http://{h}:{p}" for h in ("127.0.0.1", "localhost") for p in (8765, 8770, 8771)}
+_ACTIVITY_LOCK = threading.Lock()
+
+
+def origin_allowed(origin):
+    """No Origin header (curl, httpx, the forge) or a known local page / Chrome extension."""
+    return not origin or origin in ALLOWED_ORIGINS or origin.startswith("chrome-extension://")
+
+
+def dlq_path():
+    return Path(os.environ.get("MULE_DLQ") or (REPO_ROOT / "bridge" / "dlq.jsonl"))
+
 
 def log_mule_activity(event_type: str, details: dict):
-    ACTIVITY_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     entry = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "event": event_type,
         "details": details,
     }
     try:
-        with open(ACTIVITY_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
+        with _ACTIVITY_LOCK:
+            ACTIVITY_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with open(ACTIVITY_LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry) + "\n")
+            if ACTIVITY_LOG_PATH.stat().st_size > MAX_ACTIVITY * 400:            # trim now and then, not on every write
+                with open(ACTIVITY_LOG_PATH, "r", encoding="utf-8") as f:
+                    keep = deque(f, maxlen=MAX_ACTIVITY)
+                with open(ACTIVITY_LOG_PATH, "w", encoding="utf-8") as f:
+                    f.writelines(keep)
     except Exception:
         pass
 
@@ -117,18 +148,47 @@ def dedupe_notes():
     conn.close()
     return {"ok": True, "removed_duplicates": len(to_delete)}
 
-def get_recent_activity(limit: int = 50) -> list:
-    if not ACTIVITY_LOG_PATH.is_file():
+def _tail_jsonl(path: Path, limit: int) -> list:
+    """The last `limit` JSON lines of a file (a corrupt line is skipped, a missing file is [])."""
+    if limit <= 0 or not path.is_file():
         return []
-    lines = []
     try:
-        with open(ACTIVITY_LOG_PATH, "r", encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    lines.append(json.loads(line))
-    except Exception:
+        with open(path, "r", encoding="utf-8") as f:
+            tail = deque((ln for ln in f if ln.strip()), maxlen=limit)
+    except OSError:
         return []
-    return lines[-limit:]
+    out = []
+    for ln in tail:
+        try:
+            out.append(json.loads(ln))
+        except ValueError:
+            continue
+    return out
+
+
+def get_recent_activity(limit: int = 50) -> list:
+    return _tail_jsonl(ACTIVITY_LOG_PATH, limit)
+
+
+def get_dlq_tail(limit: int = 10) -> list:
+    """Bus tasks that used up their NAK retries, trimmed to what a reader needs."""
+    return [{"ts": d.get("ts"), "kind": d.get("kind"), "file": Path(str(d.get("file") or "")).name, "lines": d.get("lines"),
+             "instruction": str(d.get("instruction") or "")[:120]} for d in _tail_jsonl(dlq_path(), limit) if isinstance(d, dict)]
+
+
+def logs_payload(limit: int = 50) -> dict:
+    limit = max(1, min(MAX_LOG_LIMIT, int(limit)))
+    conn = ensure_db()
+    notes = conn.execute("SELECT rowid, tag, body, created_at FROM notes ORDER BY rowid DESC LIMIT ?", (limit,)).fetchall()
+    conn.close()
+    activity = get_recent_activity(limit)
+    return {
+        "activity": activity,
+        "errors": [a for a in activity if isinstance(a, dict) and (a.get("event") == "error" or (a.get("details") or {}).get("status") in ("rejected", "error"))],
+        "recent_notes": [{"id": r[0], "tag": r[1], "body": r[2], "created_at": r[3]} for r in notes],
+        "dlq": get_dlq_tail(10),
+        "manifest": get_index_manifest(),
+    }
 
 def dispatch_mule_block(raw_block: str):
     line = raw_block.strip()
@@ -149,6 +209,7 @@ def dispatch_mule_block(raw_block: str):
         log_mule_activity("dispatch_bus", {"status": "json_fallback"})
         return {"ok": True, "gate": "JSON_ONLY_FALLBACK", "block": parsed}
     except Exception as exc:
+        log_mule_activity("dispatch_bus", {"status": "rejected", "gate": "MuleValidator", "error": str(exc)[:200]})
         return {"ok": False, "gate": "MuleValidator", "error": str(exc)}
 
 HTML_CONSOLE = """<!DOCTYPE html>
@@ -292,11 +353,41 @@ class RagHandler(BaseHTTPRequestHandler):
     def _send(self, code: int, content_type: str, data: bytes):
         self.send_response(code)
         self.send_header("Content-Type", content_type)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = self.headers.get("Origin")
+        if origin and origin_allowed(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         self.end_headers()
         self.wfile.write(data)
 
+    def _json(self, code: int, obj) -> None:
+        self._send(code, "application/json", json.dumps(obj, indent=2).encode("utf-8"))
+
+    def _refuse_origin(self) -> bool:
+        origin = self.headers.get("Origin")
+        if origin_allowed(origin):
+            return False
+        log_mule_activity("error", {"status": "rejected", "reason": "origin not allowed", "origin": origin[:80], "path": self.path[:80]})
+        self._json(403, {"error": "origin not allowed"})
+        return True
+
+    def do_OPTIONS(self):
+        origin = self.headers.get("Origin")
+        if not origin_allowed(origin):
+            self._json(403, {"error": "origin not allowed"})
+            return
+        self.send_response(204)
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.end_headers()
+
     def do_GET(self):
+        if self._refuse_origin():
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/":
             self._send(200, "text/html; charset=utf-8", HTML_CONSOLE.encode("utf-8"))
@@ -306,44 +397,51 @@ class RagHandler(BaseHTTPRequestHandler):
             q = parse_qs(parsed.query).get("q", [""])[0]
             self._send(200, "application/json", json.dumps(query_rag(q), indent=2).encode("utf-8"))
         elif parsed.path == "/api/logs":
-            manifest = get_index_manifest()
-            conn = ensure_db()
-            notes = conn.execute("SELECT rowid, tag, body, created_at FROM notes ORDER BY rowid DESC LIMIT 50").fetchall()
-            conn.close()
-            payload = {
-                "activity": get_recent_activity(50),
-                "recent_notes": [{"id": r[0], "tag": r[1], "body": r[2], "created_at": r[3]} for r in notes],
-                "manifest": manifest,
-            }
-            self._send(200, "application/json", json.dumps(payload, indent=2).encode("utf-8"))
+            try:
+                limit = int(parse_qs(parsed.query).get("limit", ["50"])[0])
+            except ValueError:
+                limit = 50
+            self._json(200, logs_payload(limit))
         elif parsed.path == "/api/reindex":
-            subprocess.run([sys.executable, str(REPO_ROOT / "rag" / "indexer.py")], check=False)
-            self._send(200, "application/json", b'{"ok":true,"reindexed":true}')
+            res = subprocess.run([sys.executable, str(REPO_ROOT / "rag" / "indexer.py")], check=False)
+            log_mule_activity("reindex", {"status": "ok" if res.returncode == 0 else "error", "exit_code": res.returncode})
+            self._send(200, "application/json", json.dumps({"ok": res.returncode == 0, "reindexed": res.returncode == 0}).encode("utf-8"))
         else:
             self._send(404, "application/json", b'{"error":"not found"}')
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(length).decode("utf-8") if length else "{}"
-        payload = json.loads(raw)
-        if self.path == "/api/write":
-            res = write_note(payload.get("tag", "memory"), payload.get("body", ""))
-            self._send(200, "application/json", json.dumps(res, indent=2).encode("utf-8"))
-        elif self.path == "/api/delete":
-            res = delete_note(payload.get("id"))
-            self._send(200, "application/json", json.dumps(res, indent=2).encode("utf-8"))
-        elif self.path == "/api/dedupe":
-            res = dedupe_notes()
-            self._send(200, "application/json", json.dumps(res, indent=2).encode("utf-8"))
-        elif self.path == "/api/bus":
-            res = dispatch_mule_block(payload.get("block", ""))
-            self._send(200, "application/json", json.dumps(res, indent=2).encode("utf-8"))
-        else:
+        if self._refuse_origin():
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise ValueError("body must be a JSON object")
+        except (ValueError, UnicodeDecodeError) as exc:
+            log_mule_activity("error", {"status": "rejected", "path": self.path[:80], "error": f"bad request body: {exc}"[:200]})
+            self._json(400, {"ok": False, "error": "body must be a JSON object"})
+            return
+        routes = {"/api/write": lambda: write_note(str(payload.get("tag", "memory")), str(payload.get("body", ""))),
+                  "/api/delete": lambda: delete_note(int(payload.get("id"))),
+                  "/api/dedupe": dedupe_notes,
+                  "/api/bus": lambda: dispatch_mule_block(str(payload.get("block", "")))}
+        fn = routes.get(self.path)
+        if fn is None:
             self._send(404, "application/json", b'{"error":"not found"}')
+            return
+        try:
+            self._json(200, fn())
+        except (TypeError, ValueError) as exc:
+            log_mule_activity("error", {"status": "rejected", "path": self.path, "error": str(exc)[:200]})
+            self._json(400, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            log_mule_activity("error", {"status": "error", "path": self.path, "error": str(exc)[:200]})
+            self._json(500, {"ok": False, "error": "the RAG server hit an error; see /api/logs"})
 
     def log_message(self, format, *args):
         pass
 
 if __name__ == "__main__":
     print(f"Mule Local RAG & Bus Console running at http://{HOST}:{PORT}/")
-    HTTPServer((HOST, PORT), RagHandler).serve_forever()
+    ThreadingHTTPServer((HOST, PORT), RagHandler).serve_forever()       # a slow reindex no longer blocks searches
