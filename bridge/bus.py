@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from patching import (PatchError, apply_slice, read_lines, sha12, syntax_check,
-                      unified_diff, write_atomic)
+                      typo_check, unified_diff, write_atomic)
 
 try:
     from mule import MuleValidator, load_spec, runners
@@ -471,7 +471,8 @@ def run_task(
             gi2_node(block, NODES["worker"])                  # GI_2
             candidate = apply_slice(lines, start, end, text, newline)
             try:
-                note = syntax_check(path, candidate)          # GI_3
+                note = syntax_check(path, candidate)          # GI_3: node --check / py_compile
+                typo_check(path, "".join(lines), candidate, instruction)   # GI_3: misspelt names parse fine, so NAK them too
             except PatchError as e:
                 raise Nak("GI_3", str(e)) from None
             new_text = candidate

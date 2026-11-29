@@ -1,4 +1,4 @@
-"""bridge/: the 3-node TDMA bus. No GPU: model nodes are a local HTTP server or an injected callable."""
+﻿"""bridge/: the 3-node TDMA bus. No GPU: model nodes are a local HTTP server or an injected callable."""
 import base64
 import json
 import socket
@@ -471,3 +471,32 @@ def test_syntax_check_helper_reports_python_errors():
     with pytest.raises(patching.PatchError, match="py_compile failed"):
         patching.syntax_check(Path("t.py"), "def (:\n")
     assert patching.syntax_check(Path("t.py"), "x = 1\n") == "py_compile"
+
+
+def test_typo_check_flags_misspelt_identifiers_that_still_parse():
+    old = 'import { alive, safeSubscribe } from "./util.js";\nif (record.anchor?.isValid()) record.anchor.remove();\n'
+    p = Path("t.js")
+    new_ok = old.replace("record.anchor?.isValid()", "alive(record.anchor)")
+    assert patching.syntax_check(p, new_ok) == "node --check"
+    patching.typo_check(p, old, new_ok, "use alive")                       # clean patch passes
+    for bad in ("alief(record.anchor)", "alive(record.nachor)"):
+        new = old.replace("record.anchor?.isValid()", bad)
+        patching.syntax_check(p, new)                                       # parses fine, which is the problem
+        with pytest.raises(patching.PatchError, match="typo suspected"):
+            patching.typo_check(p, old, new, "replace isValid")
+    bad_import = old.replace("safeSubscribe", "saeSubscribe")
+    with pytest.raises(patching.PatchError, match="did you mean 'safeSubscribe'"):
+        patching.typo_check(p, old, bad_import, "add alive")
+    patching.typo_check(p, old, old + "const getBlocks = 1;\n", "add getBlocks")   # a name the instruction asked for is allowed
+    patching.typo_check(Path("t.json"), "{}", "{}", "")                     # other file types are skipped
+
+
+def test_typo_error_names_the_misspelling_and_suggestion(tmp_path):
+    f = tmp_path / "t.js"
+    f.write_text('import { alive } from "./u.js";\nif (a?.isValid()) go();\n', encoding="utf-8")
+    old = f.read_text(encoding="utf-8")
+    new = old.replace("a?.isValid()", "alief(a)")
+    with pytest.raises(patching.PatchError) as e:
+        patching.syntax_check(f, new)
+        patching.typo_check(f, old, new, "swap the probe")
+    assert "alief" in str(e.value) and "alive" in str(e.value)

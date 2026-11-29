@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import py_compile
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -72,6 +73,48 @@ def syntax_check(path: Path, text: str) -> str:
                 raise PatchError(f"json.loads failed: {e}") from None
             return "json.loads"
     return "no syntax checker for this file type"
+
+
+_IDENT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+_STR_OR_COMMENT = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|#[^\n]*""", re.S)
+
+
+def _edit_distance(a: str, b: str, cap: int = 3) -> int:
+    """Levenshtein with a transposition step, bailing out above `cap`."""
+    if abs(len(a) - len(b)) > cap:
+        return cap + 1
+    prev2, prev = None, list(range(len(b) + 1))
+    for i in range(1, len(a) + 1):
+        cur = [i] + [0] * len(b)
+        for j in range(1, len(b) + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if prev2 and i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                cur[j] = min(cur[j], prev2[j - 2] + 1)
+        prev2, prev = prev, cur
+    return prev[-1]
+
+
+def typo_check(path: Path, old_text: str, new_text: str, instruction: str = "", max_distance: int = 2) -> None:
+    """GI_3 second half (JS / Python). `node --check` and `py_compile` only prove the code parses, so a misspelt name (`alief`, `saeSubscribe`) sails through.
+    Any identifier the patch adds that is absent from the original file, and is within `max_distance` edits of a name the file already uses, is a likely typo:
+    raise PatchError naming it and the suggestion, so the worker NAKs and self-corrects. Names spelled out in the instruction are intentional and skipped."""
+    if path.suffix.lower() not in (".js", ".mjs", ".cjs", ".py"):
+        return
+    strip = lambda t: _STR_OR_COMMENT.sub(" ", t)
+    old_ids = set(_IDENT.findall(strip(old_text)))
+    asked = set(_IDENT.findall(instruction))
+    old_lines = set(old_text.splitlines())
+    changed = "\n".join(ln for ln in new_text.splitlines() if ln not in old_lines)
+    bad = []
+    for ident in dict.fromkeys(_IDENT.findall(strip(changed))):
+        if ident in old_ids or ident in asked or len(ident) < 5:
+            continue
+        near = min((o for o in old_ids if len(o) >= 4 and o != ident), key=lambda o: _edit_distance(ident, o), default=None)
+        if near is not None and _edit_distance(ident, near) <= max_distance:
+            bad.append(f"'{ident}' (did you mean '{near}'?)")
+    if bad:
+        raise PatchError("identifier typo suspected, not found in the file: " + ", ".join(bad[:4]) + ". Spell names exactly as they already appear.")
 
 
 def write_atomic(path: Path, text: str) -> None:
