@@ -2,7 +2,12 @@
 
 GET  /api/search?q=, /api/index, /api/logs?limit=   notes / docs, the index manifest, and the activity log (data/mule_activity.jsonl,
                                                     newest last, trimmed to MAX_ACTIVITY lines) with recent notes and the bridge DLQ tail
+GET  /api/rag/query?q=                              read-only engineering search (docs + notes; never Cora's mind)
 POST /api/write, /api/delete, /api/dedupe, /api/bus
+Cora's mind (table `cora_entries`, channels thought | insight | lore | house_rule | runtime_log), kept apart from the engineering `notes`:
+GET /api/cora/mind?channel=&q=&limit=, POST /api/cora/mind {channel, body, source, importance}, DELETE /api/cora/mind/{id}
+(or POST /api/cora/mind/delete {id}), POST /api/cora/mind/migrate {dry_run} moves old `feature_failure` / `cora_*` / `cora-*` notes over.
+A /api/write with one of those tags is stored in her mind instead of `notes`.
 Browsers: only this console, the Bedrock Forge workbench / Cora daemon (:8770 / :8771) and Chrome extensions may call it (other origins get 403),
 so a random web page cannot read or write your notes.
 """
@@ -63,8 +68,138 @@ def ensure_db():
     conn = sqlite3.connect(DB_PATH)
     conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(repo, path, content, updated_at)")
     conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS notes USING fts5(tag, body, created_at)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS cora_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, body TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'cora', importance REAL NOT NULL DEFAULT 1.0, created_at TEXT NOT NULL)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_cora_channel ON cora_entries(channel, id)")
     conn.commit()
     return conn
+
+
+# ----------------------------------------------------------------------------- Cora's mind: her own store, never the engineering `notes`
+CORA_CHANNELS = ("thought", "insight", "lore", "house_rule", "runtime_log")
+MAX_CORA_BODY = 4000
+MAX_CORA_LIMIT = 500
+# Old Bedrock Forge builds mirrored Cora into `notes` under these tags. They are routed to her mind instead (and migrated out by /api/cora/mind/migrate).
+CORA_TAG_CHANNEL = {"feature_failure": "runtime_log", "cora_banter_and_lore": "lore", "cora_sop": "house_rule",
+                    "cora_knowledge_bank": "insight", "cora_thoughts": "thought", "cora_thought": "thought"}
+
+
+def cora_channel_for_tag(tag: str):
+    """The mind channel for a Cora tag, or None for an engineering tag. `cora_*` / `cora-*` and `feature_failure` belong to Cora."""
+    t = (tag or "").strip().lower()
+    if t in CORA_TAG_CHANNEL:
+        return CORA_TAG_CHANNEL[t]
+    if t.startswith(("cora_", "cora-")):
+        return "house_rule" if any(w in t for w in ("persona", "voice", "rule", "sop")) else "insight"
+    return None
+
+
+def _cora_row(r) -> dict:
+    return {"id": r[0], "channel": r[1], "body": r[2], "source": r[3], "importance": r[4], "created_at": r[5]}
+
+
+def write_cora_entry(channel: str, body: str, source: str = "cora", importance=1.0, created_at=None, conn=None) -> dict:
+    channel = str(channel or "").strip().lower()
+    if channel not in CORA_CHANNELS:
+        raise ValueError(f"channel must be one of {', '.join(CORA_CHANNELS)}")
+    clean = str(body or "").strip()[:MAX_CORA_BODY]
+    if not clean:
+        return {"ok": False, "error": "Empty body ignored"}
+    imp = max(0.0, min(5.0, float(importance if importance is not None else 1.0)))
+    src = str(source or "cora").strip()[:80] or "cora"
+    own = conn is None
+    conn = conn or ensure_db()
+    try:
+        dup = conn.execute("SELECT id, created_at FROM cora_entries WHERE channel = ? AND body = ? LIMIT 1", (channel, clean)).fetchone()
+        if dup:
+            return {"ok": True, "saved": False, "duplicate": True, "id": dup[0], "channel": channel, "created_at": dup[1]}
+        ts = created_at or datetime.now(timezone.utc).isoformat()
+        cur = conn.execute("INSERT INTO cora_entries(channel, body, source, importance, created_at) VALUES (?, ?, ?, ?, ?)", (channel, clean, src, imp, ts))
+        if own:
+            conn.commit()
+        new_id = cur.lastrowid
+    finally:
+        if own:
+            conn.close()
+    if own:
+        log_mule_activity("cora_mind_write", {"id": new_id, "channel": channel, "source": src})
+    return {"ok": True, "saved": True, "id": new_id, "channel": channel, "source": src, "importance": imp, "created_at": ts}
+
+
+def list_cora_entries(channel=None, q: str = "", limit: int = 50) -> dict:
+    limit = max(1, min(MAX_CORA_LIMIT, int(limit)))
+    where, args = [], []
+    if channel:
+        channel = str(channel).strip().lower()
+        if channel not in CORA_CHANNELS:
+            raise ValueError(f"channel must be one of {', '.join(CORA_CHANNELS)}")
+        where.append("channel = ?")
+        args.append(channel)
+    for word in [w for w in str(q or "").split() if w][:8]:
+        where.append("body LIKE ? ESCAPE '\\'")
+        args.append("%" + word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%")
+    sql = "SELECT id, channel, body, source, importance, created_at FROM cora_entries"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    conn = ensure_db()
+    rows = conn.execute(sql + " ORDER BY id DESC LIMIT ?", args + [limit]).fetchall()
+    counts = dict(conn.execute("SELECT channel, COUNT(*) FROM cora_entries GROUP BY channel").fetchall())
+    conn.close()
+    return {"entries": [_cora_row(r) for r in rows], "counts": {c: counts.get(c, 0) for c in CORA_CHANNELS}, "channels": list(CORA_CHANNELS)}
+
+
+def delete_cora_entry(entry_id: int) -> dict:
+    conn = ensure_db()
+    deleted = conn.execute("DELETE FROM cora_entries WHERE id = ?", (int(entry_id),)).rowcount
+    conn.commit()
+    conn.close()
+    log_mule_activity("cora_mind_delete", {"id": int(entry_id), "deleted": deleted})
+    return {"ok": True, "deleted": deleted, "id": int(entry_id)}
+
+
+def migrate_cora_notes(dry_run: bool = False) -> dict:
+    """Move Cora's chatter (`feature_failure`, `cora_*`, `cora-*`) out of the engineering `notes` into `cora_entries`, in one transaction.
+    `dry_run` reports what would move and changes nothing."""
+    conn = ensure_db()
+    rows = [r for r in conn.execute("SELECT rowid, tag, body, created_at FROM notes ORDER BY rowid").fetchall() if cora_channel_for_tag(r[1])]
+    plan = [{"note_id": r[0], "tag": r[1], "channel": cora_channel_for_tag(r[1]), "body": r[2][:120]} for r in rows]
+    by_channel: dict = {}
+    for p in plan:
+        by_channel[p["channel"]] = by_channel.get(p["channel"], 0) + 1
+    if dry_run or not rows:
+        conn.close()
+        return {"ok": True, "dry_run": dry_run, "moved": 0, "would_move": len(plan), "by_channel": by_channel, "notes": plan}
+    try:
+        for rowid, tag, body, created in rows:
+            write_cora_entry(cora_channel_for_tag(tag), body, source=f"migrated:{tag}", created_at=created, conn=conn)
+            conn.execute("DELETE FROM notes WHERE rowid = ?", (rowid,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    log_mule_activity("cora_mind_migrate", {"moved": len(rows), "by_channel": by_channel})
+    return {"ok": True, "dry_run": False, "moved": len(rows), "by_channel": by_channel, "notes": plan}
+
+
+def cora_mind_route(method: str, path: str, query: dict, payload: dict):
+    """(status, body) for /api/cora/mind*, or None when the path is not Cora's."""
+    if path == "/api/cora/mind" and method == "GET":
+        try:
+            limit = int(query.get("limit", ["50"])[0])
+        except ValueError:
+            limit = 50
+        return 200, list_cora_entries(query.get("channel", [None])[0] or None, query.get("q", [""])[0], limit)
+    if path == "/api/cora/mind" and method == "POST":
+        return 200, write_cora_entry(payload.get("channel", ""), payload.get("body", ""), payload.get("source", "cora"), payload.get("importance", 1.0))
+    if path == "/api/cora/mind/migrate" and method == "POST":
+        return 200, migrate_cora_notes(bool(payload.get("dry_run", False)))
+    if path == "/api/cora/mind/delete" and method == "POST":
+        return 200, delete_cora_entry(int(payload.get("id")))
+    if path.startswith("/api/cora/mind/") and method == "DELETE":
+        return 200, delete_cora_entry(int(path.rsplit("/", 1)[1]))
+    return None
 
 def get_index_manifest():
     conn = ensure_db()
@@ -107,6 +242,10 @@ def write_note(tag: str, body: str):
     clean_body = body.strip()
     if not clean_body:
         return {"ok": False, "error": "Empty body ignored"}
+    channel = cora_channel_for_tag(clean_tag)
+    if channel:                                                         # Cora's chatter never lands in the engineering notes, whoever sends it
+        res = write_cora_entry(channel, clean_body, source=f"tag:{clean_tag}")
+        return {**res, "tag": clean_tag, "redirected": "cora_mind"}
     conn = ensure_db()
     existing = conn.execute(
         "SELECT rowid, created_at FROM notes WHERE tag = ? AND body = ? LIMIT 1",
@@ -188,6 +327,7 @@ def logs_payload(limit: int = 50) -> dict:
         "recent_notes": [{"id": r[0], "tag": r[1], "body": r[2], "created_at": r[3]} for r in notes],
         "dlq": get_dlq_tail(10),
         "manifest": get_index_manifest(),
+        "cora_mind": list_cora_entries(limit=1)["counts"],
     }
 
 def dispatch_mule_block(raw_block: str):
@@ -261,7 +401,60 @@ HTML_CONSOLE = """<!DOCTYPE html>
   <button id="btnBus" class="sec" onclick="doBus()">Validate & Dispatch Mule Block</button>
 
   <pre id="out">Ready.</pre>
+
+  <h3>4. Cora Mind, Thoughts &amp; Knowledge Section</h3>
+  <div class="box">
+    <div style="font-size:12px;color:#8b949e;margin-bottom:6px;">Cora's own store (table <code>cora_entries</code>), kept apart from the repo notes above. Prune it here without touching engineering memory.</div>
+    <div id="mindPills"></div>
+    <input id="mindQ" placeholder="Search Cora's mind (blank = newest)..." onkeydown="if(event.key==='Enter') loadMind()" />
+    <div class="row-btns">
+      <button class="sec" onclick="loadMind()">Show Cora's Entries</button>
+      <button class="sec" onclick="doMigrate()">Move Cora Notes Out of Repo RAG</button>
+    </div>
+    <div id="mindList"></div>
+  </div>
 <script>
+const MIND_PILLS = [["All", ""], ["Thoughts", "thought"], ["Insights", "insight"], ["Lore", "lore"], ["Rules", "house_rule"], ["Logs", "runtime_log"]];
+let mindChannel = "";
+function drawMindPills(counts) {
+  const total = Object.values(counts || {}).reduce((a, b) => a + b, 0);
+  document.getElementById('mindPills').innerHTML = MIND_PILLS.map(([label, ch]) =>
+    `<span class="pill" style="${ch === mindChannel ? 'background:#1f6feb;color:#fff' : ''}" onclick="setMind('${ch}')">${label} (${ch ? (counts || {})[ch] || 0 : total})</span>`).join('');
+}
+function setMind(ch) { mindChannel = ch; loadMind(); }
+async function loadMind() {
+  const q = encodeURIComponent(document.getElementById('mindQ').value);
+  const res = await fetch('/api/cora/mind?limit=100&q=' + q + (mindChannel ? '&channel=' + mindChannel : ''));
+  const data = await res.json();
+  drawMindPills(data.counts);
+  const box = document.getElementById('mindList');
+  const rows = data.entries || [];
+  if (!rows.length) { box.innerHTML = '<div style="color:#8b949e;font-size:12px;margin-top:6px;">Nothing here yet.</div>'; return; }
+  box.innerHTML = rows.map(e => `
+    <div class="note-card">
+      <div class="note-head">
+        <span><strong>#${e.id} [${e.channel}]</strong> &middot; <span class="src"></span> &middot; importance ${e.importance} &middot; ${e.created_at}</span>
+        <button class="del" onclick="doMindDelete(${e.id})">Forget #${e.id}</button>
+      </div>
+      <div class="note-body"></div>
+    </div>`).join('');
+  box.querySelectorAll('.note-body').forEach((el, i) => { el.textContent = rows[i].body; });
+  box.querySelectorAll('.src').forEach((el, i) => { el.textContent = rows[i].source; });
+}
+async function doMindDelete(id) {
+  const res = await fetch('/api/cora/mind/' + id, { method: 'DELETE' });
+  document.getElementById('out').textContent = JSON.stringify(await res.json(), null, 2);
+  await loadMind();
+}
+async function doMigrate() {
+  const post = (dry) => fetch('/api/cora/mind/migrate', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({dry_run: dry}) }).then(r => r.json());
+  const preview = await post(true);
+  document.getElementById('out').textContent = JSON.stringify(preview, null, 2);
+  if (!preview.would_move) { document.getElementById('out').textContent = 'The repo notes are already clean: no Cora notes to move.'; return; }
+  if (!confirm(`Move ${preview.would_move} Cora note(s) out of the repo notes into Cora's mind?`)) return;
+  document.getElementById('out').textContent = JSON.stringify(await post(false), null, 2);
+  await loadIndex(); await doSearch(); await loadMind();
+}
 async function loadIndex() {
   const res = await fetch('/api/index');
   const data = await res.json();
@@ -346,6 +539,7 @@ async function doBus() {
 }
 loadIndex();
 doSearch();
+loadMind();
 </script>
 </body></html>"""
 
@@ -380,7 +574,7 @@ class RagHandler(BaseHTTPRequestHandler):
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Access-Control-Max-Age", "600")
         self.end_headers()
@@ -393,9 +587,11 @@ class RagHandler(BaseHTTPRequestHandler):
             self._send(200, "text/html; charset=utf-8", HTML_CONSOLE.encode("utf-8"))
         elif parsed.path == "/api/index":
             self._send(200, "application/json", json.dumps(get_index_manifest(), indent=2).encode("utf-8"))
-        elif parsed.path == "/api/search":
+        elif parsed.path in ("/api/search", "/api/rag/query"):         # /api/rag/query: the read-only engineering search Cora uses for repo facts
             q = parse_qs(parsed.query).get("q", [""])[0]
             self._send(200, "application/json", json.dumps(query_rag(q), indent=2).encode("utf-8"))
+        elif parsed.path.startswith("/api/cora/mind"):
+            self._cora("GET", parsed.path, parse_qs(parsed.query), {})
         elif parsed.path == "/api/logs":
             try:
                 limit = int(parse_qs(parsed.query).get("limit", ["50"])[0])
@@ -422,6 +618,9 @@ class RagHandler(BaseHTTPRequestHandler):
             log_mule_activity("error", {"status": "rejected", "path": self.path[:80], "error": f"bad request body: {exc}"[:200]})
             self._json(400, {"ok": False, "error": "body must be a JSON object"})
             return
+        if self.path.startswith("/api/cora/mind"):
+            self._cora("POST", urlparse(self.path).path, {}, payload)
+            return
         routes = {"/api/write": lambda: write_note(str(payload.get("tag", "memory")), str(payload.get("body", ""))),
                   "/api/delete": lambda: delete_note(int(payload.get("id"))),
                   "/api/dedupe": dedupe_notes,
@@ -438,6 +637,31 @@ class RagHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             log_mule_activity("error", {"status": "error", "path": self.path, "error": str(exc)[:200]})
             self._json(500, {"ok": False, "error": "the RAG server hit an error; see /api/logs"})
+
+    def do_DELETE(self):
+        if self._refuse_origin():
+            return
+        path = urlparse(self.path).path
+        if not path.startswith("/api/cora/mind/"):
+            self._send(404, "application/json", b'{"error":"not found"}')
+            return
+        self._cora("DELETE", path, {}, {})
+
+    def _cora(self, method: str, path: str, query: dict, payload: dict) -> None:
+        try:
+            res = cora_mind_route(method, path, query, payload)
+        except (TypeError, ValueError) as exc:
+            log_mule_activity("error", {"status": "rejected", "path": path[:80], "error": str(exc)[:200]})
+            self._json(400, {"ok": False, "error": str(exc)})
+            return
+        except Exception as exc:
+            log_mule_activity("error", {"status": "error", "path": path[:80], "error": str(exc)[:200]})
+            self._json(500, {"ok": False, "error": "the RAG server hit an error; see /api/logs"})
+            return
+        if res is None:
+            self._send(404, "application/json", b'{"error":"not found"}')
+            return
+        self._json(*res)
 
     def log_message(self, format, *args):
         pass

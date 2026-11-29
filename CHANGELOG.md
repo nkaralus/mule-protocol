@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- `rag_server.py`: Cora's mind is kept apart from the engineering RAG. New table `cora_entries` (channels thought | insight | lore |
+  house_rule | runtime_log, with source, importance, created_at) and `GET/POST /api/cora/mind`, `DELETE /api/cora/mind/{id}`,
+  `POST /api/cora/mind/migrate` (moves old `feature_failure` / `cora_*` / `cora-*` notes out of `notes` once; `dry_run` previews).
+  A `/api/write` with one of those tags is stored in her mind instead of `notes`. `GET /api/rag/query` is the read-only engineering
+  search. Console section 4 (Cora Mind, Thoughts & Knowledge) with All / Thoughts / Insights / Lore / Rules / Logs pills.
 - `start_vram.ps1`: `-Mode sequential` (one model in VRAM at a time; `-Phase eyes|worker`, called by the bus
   before each slot) and `-Mode overnight-26b` (one Gemma 4 26B A4B MoE server for both roles, hot experts in
   VRAM via `--n-cpu-moe` / `-OverrideTensor`; needs a GGUF). `-DryRun` plans without touching anything.
