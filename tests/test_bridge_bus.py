@@ -500,3 +500,14 @@ def test_typo_error_names_the_misspelling_and_suggestion(tmp_path):
         patching.syntax_check(f, new)
         patching.typo_check(f, old, new, "swap the probe")
     assert "alief" in str(e.value) and "alive" in str(e.value)
+
+
+def test_typo_check_covers_compound_names_inside_strings():
+    old = 'rules("vehicle_rules").check(ROOT, load, errs)  # seat eye clearance\n'
+    p = Path("validate.py")
+    good = old + 'rules("quality_rules").check_all(ROOT, load, errs, warns, bp)\n'
+    patching.typo_check(p, old, good, 'add rules("quality_rules")')         # spelled in the instruction: allowed
+    bad = old + 'rules("vehicle_reles").check_all(ROOT, load, errs, warns, bp)\n'
+    with pytest.raises(patching.PatchError, match="vehicle_reles"):
+        patching.typo_check(p, old, bad, "add a quality gate")
+    patching.typo_check(p, old, old + 'print("plays a sound")  # prose in strings is ignored\n', "")

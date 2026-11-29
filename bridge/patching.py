@@ -79,6 +79,14 @@ _IDENT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
 _STR_OR_COMMENT = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|#[^\n]*""", re.S)
 
 
+_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/|#[^\n]*", re.S)
+
+
+def _compound(s: str) -> bool:
+    """snake_case or camelCase: a real identifier, not an English word."""
+    return "_" in s or re.search(r"[a-z][A-Z]", s) is not None
+
+
 def _edit_distance(a: str, b: str, cap: int = 3) -> int:
     """Levenshtein with a transposition step, bailing out above `cap`."""
     if abs(len(a) - len(b)) > cap:
@@ -102,12 +110,15 @@ def typo_check(path: Path, old_text: str, new_text: str, instruction: str = "", 
     if path.suffix.lower() not in (".js", ".mjs", ".cjs", ".py"):
         return
     strip = lambda t: _STR_OR_COMMENT.sub(" ", t)
-    old_ids = set(_IDENT.findall(strip(old_text)))
+    nocomment = lambda t: _COMMENT.sub(" ", t)
+    # names in code (strings and comments removed) and compound names inside string literals ("quality_rules", "getBlock"); prose in strings is ignored
+    names = lambda t: set(_IDENT.findall(strip(t))) | {s for s in _IDENT.findall(nocomment(t)) if _compound(s)}
+    old_ids = names(old_text)
     asked = set(_IDENT.findall(instruction))
     old_lines = set(old_text.splitlines())
     changed = "\n".join(ln for ln in new_text.splitlines() if ln not in old_lines)
     bad = []
-    for ident in dict.fromkeys(_IDENT.findall(strip(changed))):
+    for ident in sorted(names(changed), key=changed.find):
         if ident in old_ids or ident in asked or len(ident) < 5:
             continue
         near = min((o for o in old_ids if len(o) >= 4 and o != ident), key=lambda o: _edit_distance(ident, o), default=None)
