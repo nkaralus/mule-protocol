@@ -145,6 +145,17 @@ def test_console_has_the_cora_mind_section(server):
     assert all(f'["{p}"' in html for p in ("All", "Thoughts", "Insights", "Lore", "Logs"))
 
 
+def test_hyphenated_and_operator_queries_never_drop_the_connection(server):
+    call(server + "/api/write", "POST", {"tag": "canonical-stack-manual", "body": "GPU RTX 5070 sequential mode, llama_vk -ngl 99"})
+    call(server + "/api/write", "POST", {"tag": "repo-map", "body": "the stack manual lives in canonical notes"})
+    for q in ("canonical-stack-manual", "agent-workflow-and-stack-ops", "NOT AND OR", "a:b", "(x", "llama_vk*", 'say "hi'):
+        code, _, data = call(server + "/api/rag/query?q=" + urllib.request.quote(q))
+        assert code == 200 and isinstance(data["notes"], list), q
+    data = call(server + "/api/rag/query?q=canonical-stack-manual")[2]
+    assert data["notes"][0]["tag"] == "canonical-stack-manual"                    # an exact tag comes first
+    assert RS.fts_query('canonical-stack-manual "x') == '"canonical-stack-manual" "x"'
+
+
 def test_activity_log_is_trimmed(tmp_path, monkeypatch):
     monkeypatch.setattr(RS, "ACTIVITY_LOG_PATH", tmp_path / "a.jsonl")
     monkeypatch.setattr(RS, "MAX_ACTIVITY", 20)

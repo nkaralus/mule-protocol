@@ -216,9 +216,16 @@ def get_index_manifest():
         "tags": [{"tag": t[0], "entries": t[1], "last_updated": t[2]} for t in tags],
     }
 
+def fts_query(q: str) -> str:
+    """Every word as a quoted FTS5 phrase, so '-', ':', '*', AND / OR / NOT and parentheses in a query (e.g. a tag like canonical-stack-manual)
+    are searched as text instead of being parsed as FTS syntax (which raised and dropped the connection)."""
+    words = [w.replace('"', "") for w in str(q or "").split()]
+    return " ".join(f'"{w}"' for w in words if w)
+
+
 def query_rag(q: str, limit: int = 25):
     conn = ensure_db()
-    safe_q = " ".join(w for w in q.replace('"', "").split() if w)
+    safe_q = fts_query(q)
     if not safe_q:
         recent = conn.execute("SELECT rowid, tag, body, created_at FROM notes ORDER BY rowid DESC LIMIT ?", (limit,)).fetchall()
         conn.close()
@@ -227,14 +234,20 @@ def query_rag(q: str, limit: int = 25):
         "SELECT repo, path, snippet(docs, 2, '[', ']', '...', 36) FROM docs WHERE docs MATCH ? LIMIT ?",
         (safe_q, limit),
     ).fetchall()
+    tagged = conn.execute("SELECT rowid, tag, body, created_at FROM notes WHERE tag = ? ORDER BY rowid DESC", (q.strip(),)).fetchall()   # an exact tag first
     note_rows = conn.execute(
         "SELECT rowid, tag, body, created_at FROM notes WHERE notes MATCH ? ORDER BY rowid DESC LIMIT ?",
         (safe_q, limit),
     ).fetchall()
     conn.close()
+    seen, notes = set(), []
+    for r in list(tagged) + list(note_rows):
+        if r[0] not in seen:
+            seen.add(r[0])
+            notes.append({"id": r[0], "tag": r[1], "body": r[2], "created_at": r[3]})
     return {
         "docs": [{"repo": r[0], "path": r[1], "snippet": r[2]} for r in doc_rows],
-        "notes": [{"id": r[0], "tag": r[1], "body": r[2], "created_at": r[3]} for r in note_rows],
+        "notes": notes[:limit],
     }
 
 def write_note(tag: str, body: str):
@@ -582,6 +595,13 @@ class RagHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self._refuse_origin():
             return
+        try:
+            self._get()
+        except Exception as exc:                                        # never drop the connection: answer and log it
+            log_mule_activity("error", {"status": "error", "path": self.path[:80], "error": str(exc)[:200]})
+            self._json(500, {"ok": False, "error": "the RAG server hit an error; see /api/logs"})
+
+    def _get(self):
         parsed = urlparse(self.path)
         if parsed.path == "/":
             self._send(200, "text/html; charset=utf-8", HTML_CONSOLE.encode("utf-8"))
