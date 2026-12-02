@@ -46,7 +46,9 @@ except ImportError:  # running from a checkout without `pip install -e`
     from mule.constrain import to_gbnf
 
 SLOTS = ("SLOT_1_TASK", "SLOT_2_PLAN", "SLOT_3_EXECUTE", "SLOT_4_GUARD", "SLOT_5_VERIFY")
-OPS = ("task", "plan", "inspect", "patch_slice", "guard", "verify")
+from mule.voxel_dialect import VOXEL_OPS  # noqa: E402  (after the sys.path fallback above)
+
+OPS = ("task", "plan", "inspect", "patch_slice", "guard", "verify") + tuple(VOXEL_OPS)   # + voxel_glue_bond, voxel_surface_flow, lod_shell_compile, lod_tier_swap
 
 DEFAULT_WORKER_URL = "http://127.0.0.1:8080"
 DEFAULT_EYES_URL = "http://127.0.0.1:8081"

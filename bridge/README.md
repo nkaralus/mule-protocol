@@ -184,3 +184,7 @@ catch skipped, stubbed and unwired work; they cannot tell whether real-looking c
 - *Slow or CPU-bound* → `bridge/logs/worker.err.log` should show `offloaded N/N layers to GPU`.
 - *Audio rejected by the server* → `input_audio` support depends on your llama.cpp build and model.
 - *Non-ASCII path* → paths must be printable ASCII without quotes or backslashes.
+
+## Voxel glue and LOD frames
+
+Four typed ops (`voxel_glue_bond`, `voxel_surface_flow`, `lod_shell_compile`, `lod_tier_swap`) live in `mule/voxel_dialect.py`: the core block with `op` pinned and the op's own slots appended, one GBNF per op (`gbnf(op)`) or one union grammar (`gbnf_union()`). `bridge/voxel_gate.py` runs them through the bus gates: GI_1 echoes the pinned header (frame_id, time_slot, subnet, op, target, ref), GI_2 checks the worker's subnet, GI_3 enforces what no grammar can state (flow work `steps * budget <= 16384`, a cohesion floor the bond kind can actually reach). `python bridge/voxel_gate.py grammar <op> <frame_id>` prints a grammar; `verify <op> <frame_id> '<frame>'` runs the gates. bedrock-forge-mcp's `router_3b` uses the identical slot schemas (a test in that repo compares them).
