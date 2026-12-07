@@ -11,6 +11,8 @@ WATCH_ROOTS = [
     Path(r"C:\Users\Nkara\Gemini-tools-and-understanding"),
     Path(r"C:\Users\Nkara\bedrock-forge-mcp"),
     Path(r"C:\Users\Nkara\bedrock_settlement_runtimev2"),
+    Path(r"C:\Users\Nkara\java-forge-mcp"),
+    Path(r"C:\Users\Nkara\air-ship-java"),
 ]
 
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".pytest_cache", "dist", "build", ".gradle", ".idea"}
