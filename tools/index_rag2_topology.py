@@ -1,0 +1,280 @@
+"""Idempotent RAG 2 topology & contract indexer.
+
+Inspects live PC paths, GGUF/safetensors models, engine-telemetry-bus rules,
+bedrock-forge-mcp @mcp.tool() AST signatures, and client MCP configs, then
+upserts structured entries into data/system_topology_rag.sqlite.
+"""
+from __future__ import annotations
+
+import ast
+import json
+import os
+import sys
+from pathlib import Path
+
+MULE_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(MULE_ROOT))
+
+from bridge.rag2_store import RAG2_DB_PATH, rag2_manifest, rag2_write  # noqa: E402
+
+HOME = Path.home()
+FORGE_ROOT = HOME / "bedrock-forge-mcp"
+BUS_ROOT = HOME / "engine-telemetry-bus"
+SETTLEMENT_ROOT = HOME / "bedrock-settlement-runtime"
+AIRSHIP_ROOT = HOME / "bedrock-airship"
+
+
+def _index_pc_paths() -> None:
+    repos = {
+        "bedrock-forge-mcp": FORGE_ROOT,
+        "engine-telemetry-bus": BUS_ROOT,
+        "bedrock-settlement-runtime": SETTLEMENT_ROOT,
+        "bedrock-airship": AIRSHIP_ROOT,
+        "mule-protocol": MULE_ROOT,
+    }
+    verified_repos = {k: {"path": str(v), "exists": v.exists()} for k, v in repos.items()}
+    venv_bins = []
+    scripts_dir = FORGE_ROOT / ".venv" / "Scripts"
+    if scripts_dir.exists():
+        venv_bins = [str(p) for p in sorted(scripts_dir.glob("bedrock-forge-*.exe"))]
+
+    rag2_write({
+        "id": "pc_paths:repos_and_venvs",
+        "domain": "pc_paths",
+        "title": "Verified Local Repositories and .venv Executables",
+        "when_to_use": "Before referencing any repo path, .venv executable, or SQLite DB on this PC.",
+        "do_not_use": "Do not guess drive letters or assume Linux-only paths on Windows.",
+        "payload": {
+            "repos": verified_repos,
+            "venv_executables": venv_bins,
+            "rag1_db": str(MULE_ROOT / "rag" / "workspace_rag.db"),
+            "workbench_rag_db": str(FORGE_ROOT / "data" / "workbench_rag.sqlite"),
+            "rag2_db": str(RAG2_DB_PATH),
+            "mule_ro_mcp_proxy": str(Path(os.environ.get("TEMP", "")) / "mule_ro_mcp.py"),
+            "wsl_mapping_rule": "Windows C:\\Users\\Nkara\\... maps to /mnt/c/Users/Nkara/... in WSL/Ubuntu.",
+        },
+    })
+
+    com_mojang = HOME / "AppData" / "Local" / "Packages" / "Microsoft.MinecraftUWP_8wekyb3d8bbwe" / "LocalState" / "games" / "com.mojang"
+    rag2_write({
+        "id": "pc_paths:com_mojang",
+        "domain": "pc_paths",
+        "title": "Minecraft Bedrock com.mojang Development Folders",
+        "when_to_use": "Deploying behavior/resource packs or reading content logs.",
+        "do_not_use": "Do not write directly to release packs without PathGuard checks.",
+        "payload": {
+            "com_mojang_root": str(com_mojang),
+            "exists": com_mojang.exists(),
+            "development_behavior_packs": str(com_mojang / "development_behavior_packs"),
+            "development_resource_packs": str(com_mojang / "development_resource_packs"),
+        },
+    })
+
+
+def _index_models_and_vram() -> None:
+    search_dirs = [
+        SETTLEMENT_ROOT / "tools" / "models",
+        FORGE_ROOT / "tools" / "models",
+        HOME / "InvokeAI" / "models",
+        Path("C:/InvokeAI/models"),
+    ]
+    found_weights = []
+    for d in search_dirs:
+        if d.exists():
+            for ext in ("*.gguf", "*.safetensors"):
+                for p in d.rglob(ext):
+                    found_weights.append({"name": p.name, "path": str(p), "size_mb": round(p.stat().st_size / (1024 * 1024), 1)})
+
+    runtime_index_path = FORGE_ROOT / "data" / "forge_model_runtime_index.json"
+    runtime_profiles = {}
+    if runtime_index_path.exists():
+        try:
+            runtime_profiles = json.loads(runtime_index_path.read_text(encoding="utf-8")).get("profiles", {})
+        except Exception:
+            runtime_profiles = {}
+
+    rag2_write({
+        "id": "models_and_vram:ports_and_lease",
+        "domain": "models_and_vram",
+        "title": "Locked Port Map, Discovered Weights, and 12 GB RTX 5070 VRAM Lease",
+        "when_to_use": "Before starting llama-server, InvokeAI, or dispatching vision/LLM workers.",
+        "do_not_use": "Never run :8080/:8081/:8082 simultaneously with InvokeAI :9090 on 12 GB VRAM.",
+        "payload": {
+            "ports": {
+                "8080": "Main LLM worker (llama-server)",
+                "8081": "Gemma 4 E4B/E2B vision (llama-server)",
+                "8082": "Qwen 2.5 3B GBNF router (llama-server)",
+                "8765": "Mule RAG + RAG 2 (rag_server.py)",
+                "8766": "DevMode read-only MCP bridge (mule_ro_mcp.py)",
+                "8770": "Bedrock Forge Workbench UI",
+                "8771": "Cora daemon",
+                "9090": "InvokeAI image generation",
+            },
+            "vram_lease_rule": "12 GB RTX 5070 sequential VRAM lease: stop :8080/:8081/:8082 (tools/stop_llama.ps1) before image generation on :9090 or launching Minecraft.Windows.exe.",
+            "discovered_weights": found_weights[:50],
+            "runtime_profiles": runtime_profiles,
+        },
+    })
+
+
+def _live_frame_card() -> dict:
+    """Task-frame example and key rules taken from the live MuleValidator, so the card cannot drift from the spec.
+
+    Fails loudly if the example stops validating (spec changed): fix the example here, never ship a stale card.
+    """
+    from mule import MuleValidator
+
+    v = MuleValidator()
+    spec_slots = v.slots
+    example = {
+        "frame_id": "0x0001",
+        "time_slot": spec_slots["time_slot"]["enum"][2],
+        "subnet": "10.2.2.0/24",
+        "op": "export_model",
+        "target": "%PackExporter",
+        "ref": "10.2.2.10",
+        "exclude": ["untyped_variables", "relative_paths_up_tree"],
+    }
+    raw = json.dumps(example, separators=(",", ":"), ensure_ascii=True)
+    ok, _, errs = v.validate_raw(raw)
+    if not ok:
+        raise SystemExit(f"telemetry_bus frame example no longer passes MuleValidator: {errs}")
+    return {
+        "frame_format": "Single-line ASCII JSON validated by MuleValidator; every key required, no extras: " + raw,
+        "frame_keys": {k: (r.get("pattern") or r.get("enum") or r.get("type")) for k, r in spec_slots.items()},
+        "frame_example": example,
+    }
+
+
+def _index_telemetry_bus() -> None:
+    rag2_write({
+        "id": "telemetry_bus:subnetbus_rules",
+        "domain": "telemetry_bus",
+        "title": "engine-telemetry-bus (subnetbus) 10.2.2.0/24 Addressing & Frame Rules",
+        "when_to_use": "Constructing or validating any subnetbus task frame, node name, or GI_1..GI_3 gate.",
+        "do_not_use": "Never use underscores in %NodeName or non-ASCII characters in task frames.",
+        "payload": {
+            "subnet": "10.2.2.0/24",
+            "addressing": {
+                "reserved": ".1-.9 and .255",
+                "active_nodes": ".10+",
+            },
+            "node_naming": "CamelCase %NodeName only (no underscores): %PartSeg00, %PivotRightHandGrip, %OutBedrock, %OutGltf, %Bp..., %Ch..., %Wr...",
+            **_live_frame_card(),
+            "frame_id_regex": "0x[0-9a-fA-F]{4}",
+            "failure_codes": {
+                "GI_1": "Target/ref/subnet mismatch. Recovery: echo exact target, ref, and subnet '10.2.2.0/24' from the task frame.",
+                "GI_2": "Same-subnet or ASCII relative path isolation violation. Recovery: use ASCII relative paths within the same subnet.",
+                "GI_3": "Solid AABB overlap, world box (x -128..128, y -64..192) violation, or PathGuard write fence violation. Recovery: resolve AABB overlap or stay inside world box / allowed write paths.",
+            },
+        },
+    })
+
+
+def _extract_mcp_tools(server_py: Path) -> list[dict]:
+    if not server_py.exists():
+        return []
+    tree = ast.parse(server_py.read_text(encoding="utf-8", errors="replace"))
+    tools = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            is_tool = any(
+                (isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr == "tool")
+                or (isinstance(d, ast.Attribute) and d.attr == "tool")
+                or (isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id in ("_tool", "forge_tool"))
+                or (isinstance(d, ast.Name) and d.id in ("_tool", "forge_tool"))
+                for d in node.decorator_list
+            )
+            if not is_tool:
+                continue
+            args = []
+            defaults = [None] * (len(node.args.args) - len(node.args.defaults)) + list(node.args.defaults)
+            for arg, default in zip(node.args.args, defaults):
+                ann = ast.unparse(arg.annotation) if arg.annotation else "Any"
+                dval = ast.unparse(default) if default is not None else "<required>"
+                args.append({"name": arg.arg, "type": ann, "default": dval})
+            doc = ast.get_docstring(node) or ""
+            tools.append({
+                "name": node.name,
+                "file": server_py.name,
+                "args": args,
+                "doc_summary": doc.splitlines()[0] if doc else "",
+            })
+    return tools
+
+
+def _index_mcp_tool_contracts() -> None:
+    tools = []
+    for fname in ("server.py", "server_cad.py"):
+        tools.extend(_extract_mcp_tools(FORGE_ROOT / "src" / "bedrock_forge_mcp" / fname))
+
+    for t in tools:
+        rag2_write({
+            "id": f"mcp_tool_contracts:{t['name']}",
+            "domain": "mcp_tool_contracts",
+            "title": f"MCP Tool: {t['name']} ({t['file']})",
+            "when_to_use": t["doc_summary"] or f"Calling {t['name']} on bedrock-forge-mcp.",
+            "do_not_use": "Do not pass wrong types or omit required arguments.",
+            "payload": t,
+        })
+
+    rag2_write({
+        "id": "mcp_tool_contracts:_tool_guard_gates",
+        "domain": "mcp_tool_contracts",
+        "title": "Mandatory tool_guard.py Prerequisite Gates & Vector Rules",
+        "when_to_use": "Before calling export_canonical_rig, marketplace_preflight, pre_package_gate, or geometry tools.",
+        "do_not_use": "Never skip visual_gate_check(..., query_vision=True) before packaging.",
+        "payload": {
+            "gates": [
+                "render_rig_views must run before export_canonical_rig",
+                "visual_gate_check(..., query_vision=True) must pass before marketplace_preflight / pre_package_gate",
+            ],
+            "vector_rule": "3-vectors must be [x, y, z] numeric lists; paths must be valid ASCII relative or repo-scoped paths.",
+        },
+    })
+
+
+def _index_client_configs() -> None:
+    configs = [
+        FORGE_ROOT / ".mcp.json",
+        SETTLEMENT_ROOT / ".mcp.json",
+        HOME / ".agy" / "mcp.json",
+        HOME / ".claude" / "settings.json",
+        HOME / ".gemini" / "antigravity-cli" / "mcp.json",
+    ]
+    summary = {}
+    for cfg in configs:
+        entry = {"exists": cfg.exists()}
+        if cfg.exists():
+            try:
+                data = json.loads(cfg.read_text(encoding="utf-8"))
+                servers = data.get("mcpServers", {})
+                bf = servers.get("bedrock-forge", {})
+                entry["has_bedrock_forge"] = bool(bf)
+                entry["command"] = bf.get("command")
+                entry["ai_family"] = (bf.get("env") or {}).get("BEDROCK_FORGE_AI_FAMILY")
+            except Exception as exc:
+                entry["error"] = str(exc)
+        summary[str(cfg)] = entry
+
+    rag2_write({
+        "id": "client_configs:mcp_and_ai_family",
+        "domain": "client_configs",
+        "title": "Live Client MCP Configs & BEDROCK_FORGE_AI_FAMILY",
+        "when_to_use": "Diagnosing acting_family() fail-closed errors or MCP server startup.",
+        "do_not_use": "Do not leave BEDROCK_FORGE_AI_FAMILY unset in .mcp.json or .agy/mcp.json.",
+        "payload": summary,
+    })
+
+
+def main() -> None:
+    _index_pc_paths()
+    _index_models_and_vram()
+    _index_telemetry_bus()
+    _index_mcp_tool_contracts()
+    _index_client_configs()
+    print(json.dumps(rag2_manifest(), indent=2))
+
+
+if __name__ == "__main__":
+    main()
