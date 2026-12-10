@@ -1,0 +1,257 @@
+"""RAG 2: System, Models, Telemetry Bus, and Tool-Contract store.
+
+Isolated from workbench_rag.sqlite / workspace_rag.db so infrastructure,
+bus topology, and MCP tool-contract queries return zero domain-codex noise.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+RAG2_DB_PATH = REPO_ROOT / "data" / "system_topology_rag.sqlite"
+RAG2_DOMAINS = (
+    "pc_paths",
+    "models_and_vram",
+    "telemetry_bus",
+    "mcp_tool_contracts",
+    "client_configs",
+    "review_staging",
+    "distilled_patterns",
+    "repo_catalog",
+)
+
+
+def ensure_rag2_db(db_path: Path = RAG2_DB_PATH) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS rag2_entries (
+            id TEXT PRIMARY KEY,
+            domain TEXT NOT NULL,
+            title TEXT NOT NULL,
+            when_to_use TEXT NOT NULL DEFAULT '',
+            do_not_use TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            updated_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_rag2_domain ON rag2_entries(domain)")
+    conn.execute(
+        """CREATE VIRTUAL TABLE IF NOT EXISTS rag2_fts USING fts5(
+            id UNINDEXED,
+            domain,
+            title,
+            when_to_use,
+            do_not_use,
+            payload_json
+        )"""
+    )
+    conn.commit()
+    return conn
+
+
+def rag2_write(entry: dict, db_path: Path = RAG2_DB_PATH) -> dict:
+    entry_id = str(entry.get("id") or "").strip()
+    domain = str(entry.get("domain") or "").strip()
+    title = str(entry.get("title") or "").strip()
+    if not entry_id or not domain or not title:
+        raise ValueError("id, domain, and title are required")
+    if domain not in RAG2_DOMAINS:
+        raise ValueError(f"domain must be one of {RAG2_DOMAINS}")
+
+    when_to_use = str(entry.get("when_to_use") or "")
+    do_not_use = str(entry.get("do_not_use") or "")
+    payload = entry.get("payload") if "payload" in entry else entry.get("payload_json", {})
+    if isinstance(payload, str):
+        payload_json = payload
+    else:
+        payload_json = json.dumps(payload or {}, ensure_ascii=False)
+    updated_at = str(entry.get("updated_at") or datetime.now(timezone.utc).isoformat())
+
+    conn = ensure_rag2_db(db_path)
+    try:
+        conn.execute(
+            """INSERT INTO rag2_entries (id, domain, title, when_to_use, do_not_use, payload_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 domain=excluded.domain,
+                 title=excluded.title,
+                 when_to_use=excluded.when_to_use,
+                 do_not_use=excluded.do_not_use,
+                 payload_json=excluded.payload_json,
+                 updated_at=excluded.updated_at""",
+            (entry_id, domain, title, when_to_use, do_not_use, payload_json, updated_at),
+        )
+        conn.execute("DELETE FROM rag2_fts WHERE id = ?", (entry_id,))
+        conn.execute(
+            """INSERT INTO rag2_fts (id, domain, title, when_to_use, do_not_use, payload_json)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (entry_id, domain, title, when_to_use, do_not_use, payload_json),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": True, "id": entry_id, "domain": domain, "updated_at": updated_at}
+
+
+def _fts_query(raw: str) -> str:
+    tokens = re.findall(r"[A-Za-z0-9_]+", raw)
+    if not tokens:
+        return ""
+    return " OR ".join(f'"{t}"' for t in tokens[:12])
+
+
+def _row_to_dict(row) -> dict:
+    try:
+        payload = json.loads(row[5]) if row[5] else {}
+    except Exception:
+        payload = {"raw": row[5]}
+    return {
+        "id": row[0],
+        "domain": row[1],
+        "title": row[2],
+        "when_to_use": row[3],
+        "do_not_use": row[4],
+        "payload": payload,
+        "updated_at": row[6],
+    }
+
+
+def rag2_search(
+    query: str = "",
+    domain: str = "",
+    limit: int = 12,
+    db_path: Path = RAG2_DB_PATH,
+) -> dict:
+    limit = max(1, min(int(limit or 12), 100))
+    domain = (domain or "").strip()
+    query = (query or "").strip()
+    conn = ensure_rag2_db(db_path)
+    try:
+        rows = []
+        if query:
+            fts_q = _fts_query(query)
+            if fts_q:
+                try:
+                    sql = """
+                        SELECT e.id, e.domain, e.title, e.when_to_use, e.do_not_use, e.payload_json, e.updated_at
+                        FROM rag2_fts f
+                        JOIN rag2_entries e ON e.id = f.id
+                        WHERE rag2_fts MATCH ?
+                    """
+                    params: list = [fts_q]
+                    if domain:
+                        sql += " AND e.domain = ?"
+                        params.append(domain)
+                    sql += " ORDER BY bm25(rag2_fts) LIMIT ?"
+                    params.append(limit)
+                    rows = conn.execute(sql, params).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+            if not rows:
+                like = f"%{query}%"
+                sql = """
+                    SELECT id, domain, title, when_to_use, do_not_use, payload_json, updated_at
+                    FROM rag2_entries
+                    WHERE (title LIKE ? OR when_to_use LIKE ? OR do_not_use LIKE ? OR payload_json LIKE ?)
+                """
+                params = [like, like, like, like]
+                if domain:
+                    sql += " AND domain = ?"
+                    params.append(domain)
+                sql += " ORDER BY updated_at DESC LIMIT ?"
+                params.append(limit)
+                rows = conn.execute(sql, params).fetchall()
+        else:
+            sql = "SELECT id, domain, title, when_to_use, do_not_use, payload_json, updated_at FROM rag2_entries"
+            params = []
+            if domain:
+                sql += " WHERE domain = ?"
+                params.append(domain)
+            sql += " ORDER BY domain, id LIMIT ?"
+            params.append(limit)
+            rows = conn.execute(sql, params).fetchall()
+        results = [_row_to_dict(r) for r in rows]
+    finally:
+        conn.close()
+    return {"ok": True, "query": query, "domain": domain, "count": len(results), "results": results}
+
+
+def rag2_manifest(db_path: Path = RAG2_DB_PATH) -> dict:
+    conn = ensure_rag2_db(db_path)
+    try:
+        counts = {d: 0 for d in RAG2_DOMAINS}
+        for dom, cnt in conn.execute("SELECT domain, COUNT(*) FROM rag2_entries GROUP BY domain").fetchall():
+            counts[dom] = cnt
+        total = sum(counts.values())
+        last_indexed = conn.execute("SELECT MAX(updated_at) FROM rag2_entries").fetchone()[0]
+    finally:
+        conn.close()
+    return {
+        "ok": True,
+        "db_path": str(db_path),
+        "total": total,
+        "domains": counts,
+        "last_indexed": last_indexed,
+    }
+
+
+def rag2_review_approve(entry_id: str, db_path: Path = RAG2_DB_PATH) -> dict:
+    entry_id = (entry_id or "").strip()
+    if not entry_id:
+        raise ValueError("id is required")
+    conn = ensure_rag2_db(db_path)
+    try:
+        row = conn.execute(
+            "SELECT id, domain, title, when_to_use, do_not_use, payload_json FROM rag2_entries WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError(f"entry not found: {entry_id}")
+        try:
+            payload = json.loads(row[5]) if row[5] else {}
+        except Exception:
+            payload = {"raw": row[5]}
+        if not isinstance(payload, dict):
+            payload = {"value": payload}
+        payload["status"] = "approved"
+        payload["promoted_from"] = row[1]
+        new_id = entry_id.replace("review_staging:", "distilled_patterns:", 1) if entry_id.startswith("review_staging:") else f"distilled_patterns:{entry_id}"
+        conn.execute("DELETE FROM rag2_entries WHERE id = ?", (entry_id,))
+        conn.execute("DELETE FROM rag2_fts WHERE id = ?", (entry_id,))
+        conn.commit()
+    finally:
+        conn.close()
+    res = rag2_write(
+        {
+            "id": new_id,
+            "domain": "distilled_patterns",
+            "title": row[2],
+            "when_to_use": row[3],
+            "do_not_use": row[4],
+            "payload": payload,
+        },
+        db_path=db_path,
+    )
+    return {"ok": True, "approved_id": new_id, "removed_staging_id": entry_id, "updated_at": res["updated_at"]}
+
+
+def rag2_review_reject(entry_id: str, reason: str = "", db_path: Path = RAG2_DB_PATH) -> dict:
+    entry_id = (entry_id or "").strip()
+    if not entry_id:
+        raise ValueError("id is required")
+    conn = ensure_rag2_db(db_path)
+    try:
+        cur = conn.execute("DELETE FROM rag2_entries WHERE id = ?", (entry_id,))
+        conn.execute("DELETE FROM rag2_fts WHERE id = ?", (entry_id,))
+        conn.commit()
+        deleted = cur.rowcount
+    finally:
+        conn.close()
+    if deleted == 0:
+        raise ValueError(f"entry not found: {entry_id}")
+    return {"ok": True, "rejected_id": entry_id, "reason": reason}
