@@ -107,8 +107,46 @@ def ensure_rag2_db(db_path: Path = RAG2_DB_PATH) -> sqlite3.Connection:
         )"""
     )
     conn.execute("CREATE INDEX IF NOT EXISTS ix_pure_tool ON pure_steel(tool_name)")
+    conn.execute(
+        """CREATE VIRTUAL TABLE IF NOT EXISTS rag_recipes_fts USING fts5(
+            error_code,
+            gate,
+            rule_text,
+            fix_formula,
+            golden_packet_json
+        )"""
+    )
+    # Schema migrations for existing DBs
+    _ensure_columns(conn, "scrapyard", {
+        "engine": "TEXT NOT NULL DEFAULT 'bedrock-forge-2'",
+        "base_revision": "INTEGER NOT NULL DEFAULT 0",
+        "scene_sha256": "TEXT NOT NULL DEFAULT ''",
+        "model_fingerprint": "TEXT NOT NULL DEFAULT ''",
+    })
+    _ensure_columns(conn, "bloom_steel", {
+        "ingot_type": "TEXT NOT NULL DEFAULT 'dpo_single'",
+        "base_revision": "INTEGER NOT NULL DEFAULT 0",
+        "scene_sha256": "TEXT NOT NULL DEFAULT ''",
+        "model_fingerprint": "TEXT NOT NULL DEFAULT ''",
+        "frequency_count": "INTEGER NOT NULL DEFAULT 1",
+        "trajectory_steps_json": "TEXT NOT NULL DEFAULT '[]'",
+        "replay_verified": "INTEGER NOT NULL DEFAULT 0",
+    })
+    _ensure_columns(conn, "pure_steel", {
+        "gate": "TEXT NOT NULL DEFAULT ''",
+        "fix_formula": "TEXT NOT NULL DEFAULT ''",
+        "golden_example_json": "TEXT NOT NULL DEFAULT '{}'",
+        "frequency_count": "INTEGER NOT NULL DEFAULT 1",
+    })
     conn.commit()
     return conn
+
+
+def _ensure_columns(conn: sqlite3.Connection, table: str, cols: dict[str, str]) -> None:
+    existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for col, decl in cols.items():
+        if col not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
 
 def rag2_write(entry: dict, db_path: Path = RAG2_DB_PATH) -> dict:

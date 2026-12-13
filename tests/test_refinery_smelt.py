@@ -1,46 +1,32 @@
-"""Tests for Tier 2 & 3 Forge Refinery: Scrapyard -> Slag Cleaner -> Bloom Steel -> Pure Steel -> SFT/DPO."""
+"""Tests for Tier 2 & 3 Forge Refinery: revision/fingerprint splitting, anti-reward-hacking, replay, rag_recipes_fts, and build_messages export."""
 from __future__ import annotations
 
 import json
-import sqlite3
 from pathlib import Path
 
 from bridge.rag2_store import ensure_rag2_db, rag2_write
-from mule_protocol import smelt
+from mule_protocol import export_bench, smelt
 
 
-def test_slag_cleaning_and_recovery_pair_welding(tmp_path: Path) -> None:
+def test_revision_splitting_anti_reward_hacking_dedup_and_replay(tmp_path: Path) -> None:
     db_path = tmp_path / "rag2.sqlite"
     sdir = tmp_path / "trajectories"
     sdir.mkdir()
 
-    # Write a scrapyard file with:
-    # 1. Duplicate TRAP retry -> second becomes slag
-    # 2. Recovery PASS -> welded with first TRAP into bloom_steel
-    # 3. Dead-end syntax error with no PASS -> slag
-    # 4. Malformed JSON line -> slag
     records = [
+        # 1. Same (base_revision, scene_sha256, model_fingerprint) -> dpo_single
         json.dumps({
             "timestamp": "2026-12-13T10:00:01+00:00",
             "session_id": "sess-1",
             "ai_family": "antigravity",
             "repo_path": "demo_pack",
             "tool_name": "studio_build.paint_pbr",
-            "full_args": {"op": "paint_pbr", "spec": {"normal": True, "heightmap": True}},
+            "full_args": {"op": "paint_pbr", "spec": {"normal": True, "heightmap": True, "preset": "dragon"}},
+            "base_revision": 5,
+            "scene_sha256": "abc123",
+            "model_fingerprint": "dragon.geo.json",
             "error_code": "H_PARAM",
-            "error_detail": "cannot wire both normal and heightmap",
-            "diff_summary": "",
-            "outcome": "TRAP",
-        }),
-        json.dumps({
-            "timestamp": "2026-12-13T10:00:02+00:00",
-            "session_id": "sess-1",
-            "ai_family": "antigravity",
-            "repo_path": "demo_pack",
-            "tool_name": "studio_build.paint_pbr",
-            "full_args": {"op": "paint_pbr", "spec": {"normal": True, "heightmap": True}},
-            "error_code": "H_PARAM",
-            "error_detail": "cannot wire both normal and heightmap",
+            "error_detail": "cannot wire both normal and heightmap in texture_set",
             "diff_summary": "",
             "outcome": "TRAP",
         }),
@@ -50,29 +36,111 @@ def test_slag_cleaning_and_recovery_pair_welding(tmp_path: Path) -> None:
             "ai_family": "antigravity",
             "repo_path": "demo_pack",
             "tool_name": "studio_build.paint_pbr",
-            "full_args": {"op": "paint_pbr", "spec": {"normal": True}},
-            "error_code": "",
+            "full_args": {"op": "paint_pbr", "spec": {"normal": True, "preset": "dragon"}},
+            "base_revision": 5,
+            "scene_sha256": "abc123",
+            "model_fingerprint": "dragon.geo.json",
+            "error_code": None,
             "error_detail": "",
             "diff_summary": "updated texture_set.json",
             "outcome": "PASS",
         }),
+        # 2. Different base_revision / scene_sha256 -> sft_multi
         json.dumps({
             "timestamp": "2026-12-13T10:01:00+00:00",
             "session_id": "sess-2",
             "ai_family": "claude_code",
             "repo_path": "demo_pack",
-            "tool_name": "cli:gen_content.py",
-            "full_args": {"command": ["python", "gen_content.py"]},
-            "error_code": "EXIT_1",
-            "error_detail": "SyntaxError: invalid syntax at line 12",
+            "tool_name": "model_validate",
+            "full_args": {"project": "demo_pack", "model_file": "src/models/ship.geo.json"},
+            "base_revision": 1,
+            "scene_sha256": "sha_old",
+            "model_fingerprint": "ship.geo.json",
+            "error_code": "VERIFY_FAILED",
+            "error_detail": "floating part detected",
             "diff_summary": "",
             "outcome": "TRAP",
         }),
-        "{broken json line",
+        json.dumps({
+            "timestamp": "2026-12-13T10:01:10+00:00",
+            "session_id": "sess-2",
+            "ai_family": "claude_code",
+            "repo_path": "demo_pack",
+            "tool_name": "model_validate",
+            "full_args": {"project": "demo_pack", "model_file": "src/models/ship.geo.json", "kind": "entity"},
+            "base_revision": 2,
+            "scene_sha256": "sha_new",
+            "model_fingerprint": "ship.geo.json",
+            "error_code": None,
+            "error_detail": "",
+            "diff_summary": "snapped child cube",
+            "outcome": "PASS",
+        }),
+        # 3. Anti-reward-hacking: introduces # noqa -> rejected as slag
+        json.dumps({
+            "timestamp": "2026-12-13T10:02:00+00:00",
+            "session_id": "sess-3",
+            "ai_family": "local",
+            "repo_path": "demo_pack",
+            "tool_name": "cli:validate.py",
+            "full_args": {"code": "assert x > 0"},
+            "base_revision": 1,
+            "scene_sha256": "sha1",
+            "model_fingerprint": "",
+            "error_code": "EXIT_1",
+            "error_detail": "lint failed",
+            "diff_summary": "",
+            "outcome": "TRAP",
+        }),
+        json.dumps({
+            "timestamp": "2026-12-13T10:02:05+00:00",
+            "session_id": "sess-3",
+            "ai_family": "local",
+            "repo_path": "demo_pack",
+            "tool_name": "cli:validate.py",
+            "full_args": {"code": "assert x > 0  # noqa"},
+            "base_revision": 1,
+            "scene_sha256": "sha1",
+            "model_fingerprint": "",
+            "error_code": None,
+            "error_detail": "",
+            "diff_summary": "validate.py",
+            "outcome": "PASS",
+        }),
+        # 4. Cosine > 0.92 duplicate of sess-1 -> increments frequency_count
+        json.dumps({
+            "timestamp": "2026-12-13T10:03:00+00:00",
+            "session_id": "sess-4",
+            "ai_family": "antigravity",
+            "repo_path": "demo_pack",
+            "tool_name": "studio_build.paint_pbr",
+            "full_args": {"op": "paint_pbr", "spec": {"normal": True, "heightmap": True, "preset": "dragon"}},
+            "base_revision": 9,
+            "scene_sha256": "xyz999",
+            "model_fingerprint": "dragon.geo.json",
+            "error_code": "H_PARAM",
+            "error_detail": "cannot wire both normal and heightmap in texture_set",
+            "diff_summary": "",
+            "outcome": "TRAP",
+        }),
+        json.dumps({
+            "timestamp": "2026-12-13T10:03:05+00:00",
+            "session_id": "sess-4",
+            "ai_family": "antigravity",
+            "repo_path": "demo_pack",
+            "tool_name": "studio_build.paint_pbr",
+            "full_args": {"op": "paint_pbr", "spec": {"normal": True, "preset": "dragon"}},
+            "base_revision": 9,
+            "scene_sha256": "xyz999",
+            "model_fingerprint": "dragon.geo.json",
+            "error_code": None,
+            "error_detail": "",
+            "diff_summary": "updated texture_set.json",
+            "outcome": "PASS",
+        }),
     ]
     (sdir / "scrapyard_2026-12-13.jsonl").write_text("\n".join(records) + "\n", encoding="utf-8")
 
-    # Seed a review_staging card for backfill
     rag2_write(
         {
             "id": "staging-trap-1",
@@ -85,45 +153,40 @@ def test_slag_cleaning_and_recovery_pair_welding(tmp_path: Path) -> None:
         db_path=db_path,
     )
 
-    res = smelt.smelt_all(scrapyard_dir=sdir, usage_log_path=tmp_path / "missing_usage.jsonl", db_path=db_path)
+    res = smelt.smelt_all(scrapyard_dir=sdir, usage_log_path=tmp_path / "missing.jsonl", db_path=db_path, replay=True)
     assert res["ok"] is True
-    assert res["slag"]["duplicate_retry"] == 1
-    assert res["slag"]["dead_end_syntax_error"] == 1
-    assert res["bloom_extracted"] == 1
-    assert res["backfilled"]["review_staging"] == 1
+    assert res["bloom_extracted"]["dpo_single"] == 1
+    assert res["bloom_extracted"]["sft_multi"] == 1
+    assert res["bloom_extracted"]["deduplicated"] == 1
+    assert res["bloom_extracted"]["reward_hack_slag"] == 1
+    assert res["replay"]["verified"] >= 2
 
     summary = smelt.refinery_summary(db_path=db_path)
-    assert summary["counts"]["scrapyard_slag"] == 3  # dup + dead-end syntax + malformed json
-    assert summary["counts"]["bloom_pending"] == 2
+    pbr_bloom = next(b for b in summary["pending_bloom"] if b["tool_name"] == "studio_build.paint_pbr")
+    assert pbr_bloom["ingot_type"] == "dpo_single"
+    assert pbr_bloom["frequency_count"] == 2
+    assert pbr_bloom["replay_verified"] is True
 
-    # Promote the scrapyard bloom ingot to Pure Steel
-    scrap_bloom = next(b for b in summary["pending_bloom"] if b["source"] == "scrapyard")
+    ship_bloom = next(b for b in summary["pending_bloom"] if b["tool_name"] == "model_validate")
+    assert ship_bloom["ingot_type"] == "sft_multi"
+
+    # Promote both to Pure Steel + rag_recipes_fts
     sop_file = tmp_path / "SOP.md"
     sop_file.write_text("# SOP\n\n## 5. NEGATIVE RULES\n- NEVER break rules.\n\n## 6. Next\n", encoding="utf-8")
-    tests_dir = tmp_path / "tests"
+    p1 = smelt.promote_bloom_to_pure_steel(pbr_bloom["id"], db_path=db_path, sop_path=sop_file, tests_dir=tmp_path / "tests")
+    p2 = smelt.promote_bloom_to_pure_steel(ship_bloom["id"], db_path=db_path, sop_path=sop_file, tests_dir=tmp_path / "tests")
+    assert p1["ok"] and p2["ok"]
 
-    promoted = smelt.promote_bloom_to_pure_steel(
-        scrap_bloom["id"],
-        db_path=db_path,
-        sop_path=sop_file,
-        tests_dir=tests_dir,
-    )
-    assert promoted["ok"] is True
-    assert promoted["sop_updated"] is True
-    assert Path(promoted["validator_stub_path"]).is_file()
-    assert "NEVER" in sop_file.read_text(encoding="utf-8")
+    # Check rag_recipes_fts top 3 query
+    q = smelt.query_refinery("paint_pbr", db_path=db_path, limit=3)
+    assert len(q["recipes"]) >= 1
+    assert len(q["pure_steel"]) <= 3
 
-    # Query refinery finds pure_steel first
-    q = smelt.query_refinery("paint_pbr", db_path=db_path)
-    assert len(q["pure_steel"]) == 1
-    assert q["pure_steel"][0]["id"] == promoted["pure_id"]
-
-    # Export SFT and DPO JSONL datasets
-    exp = smelt.export_datasets(db_path=db_path, out_dir=tmp_path / "data")
-    assert exp["sft_count"] == 1
-    assert exp["dpo_count"] == 1
+    # Export SFT & two-layer DPO datasets via mule.prompt.build_messages
+    exp = export_bench.export_all(db_path=db_path, out_dir=tmp_path / "data", include_thought=True)
+    assert exp["sft_count"] == 2
+    assert exp["dpo_syntax_count"] == 1  # H_PARAM
+    assert exp["dpo_gates_count"] >= 1   # VERIFY_FAILED
     sft_row = json.loads(Path(exp["sft_path"]).read_text(encoding="utf-8").splitlines()[0])
-    dpo_row = json.loads(Path(exp["dpo_path"]).read_text(encoding="utf-8").splitlines()[0])
-    assert sft_row["tool_name"] == "studio_build.paint_pbr"
-    assert dpo_row["chosen"]
-    assert dpo_row["rejected"]
+    assert "<thought>" in sft_row["gemma_messages"][-1]["content"]
+    assert "<|im_start|>system" in sft_row["qwen_chatml"]

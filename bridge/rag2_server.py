@@ -15,8 +15,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from bridge.rag2_store import rag2_manifest, rag2_review_approve, rag2_review_reject, rag2_search, rag2_write  # noqa: E402
+from mule_protocol.export_bench import export_all as export_bench_datasets  # noqa: E402
 from mule_protocol.smelt import (  # noqa: E402
-    export_datasets,
     promote_bloom_to_pure_steel,
     query_refinery,
     refinery_summary,
@@ -165,7 +165,7 @@ async function loadRefinery() {
     const row = document.createElement('div');
     row.style.cssText = 'border-top:1px solid #334155;padding:8px 0;margin-top:6px;';
     row.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-        <div><b>${b.tool_name}</b> <span style="color:#f87171;">[${b.error_code || 'TRAP'}]</span> <span style="color:#94a3b8;font-size:12px;">(${b.id} | ${b.ai_family || 'ai'})</span></div>
+        <div><b>${b.tool_name}</b> <span style="color:#f87171;">[${b.error_code || 'TRAP'}]</span> <span style="color:#38bdf8;font-size:12px;">[${b.ingot_type || 'dpo_single'} | freq=${b.frequency_count || 1}${b.replay_verified ? ' | REPLAY_OK' : ''}]</span> <span style="color:#94a3b8;font-size:12px;">(${b.id})</span></div>
         <button style="background:#16a34a;padding:4px 10px;font-size:12px;" onclick="forgePureSteel('${b.id}')">Forge Into Pure Steel</button>
       </div>
       <div class="meta" style="margin-top:4px;">Rule: ${b.root_cause_rule}</div>
@@ -188,7 +188,7 @@ async function forgePureSteel(bloomId) {
 async function exportDataset() {
   const res = await fetch('/api/refinery/export', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
   const d = await res.json();
-  document.getElementById('refineryStatus').textContent = d.ok ? `Exported SFT (${d.sft_count}) & DPO (${d.dpo_count}) -> data/pure_steel_*.jsonl` : `Error: ${d.error}`;
+  document.getElementById('refineryStatus').textContent = d.ok ? `Exported SFT (${d.sft_count}), DPO Syntax (${d.dpo_syntax_count}), DPO Gates (${d.dpo_gates_count})` : `Error: ${d.error}`;
 }
 loadManifest();
 loadRefinery();
@@ -280,7 +280,7 @@ class Rag2Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._json(400, {"ok": False, "error": str(exc)})
         elif self.path == "/api/refinery/export":
-            self._json(200, export_datasets())
+            self._json(200, export_bench_datasets())
         else:
             self._json(404, {"error": "not found"})
 
