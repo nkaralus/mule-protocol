@@ -347,10 +347,30 @@ def synthesize_patch_from_ticket(ticket: Dict[str, Any]) -> Optional[Dict[str, A
         anchor = [0.0, 0.0, 0.0]
         if isinstance(expected, dict) and isinstance(expected.get("parent_socket"), (list, tuple)):
             anchor = [float(x) for x in expected["parent_socket"][:3]]
-        return {"action": "patch_rig", "op": "snap_pivot_to_socket", "target": target, "pivot": anchor, "code": "PIVOT_SOCKET_DETACH"}
+        return {
+            "action": "patch_rig",
+            "op": "snap_pivot_to_socket",
+            "target": target,
+            "pivot": anchor,
+            "coupled_aabb_check": True,
+            "pose_angles_deg": [-180, -135, -90, -45, 0, 45, 90, 135, 180],
+            "scale_factors": [0.5, 1.0, 2.0],
+            "candidate_offsets": [[0.0, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, -0.5, 0.0], [0.5, 0.0, 0.0], [-0.5, 0.0, 0.0]],
+            "code": "PIVOT_SOCKET_DETACH",
+        }
 
     if raw_code == "COMPOUND_KINEMATIC_CLIP" or "kinematic_clip" in raw_code.lower():
-        return {"action": "compile_animation", "op": "clamp_keyframe_rotations", "target": target, "bounds_deg": [-45.0, 45.0], "code": "COMPOUND_KINEMATIC_CLIP"}
+        return {
+            "action": "compile_animation",
+            "op": "clamp_keyframe_rotations",
+            "target": target,
+            "bounds_deg": [-45.0, 45.0],
+            "coupled_aabb_check": True,
+            "pose_angles_deg": [-180, -135, -90, -45, 0, 45, 90, 135, 180],
+            "scale_factors": [0.5, 1.0, 2.0],
+            "candidate_bounds_deg": [[-85.0, 85.0], [-60.0, 60.0], [-45.0, 45.0], [-30.0, 30.0]],
+            "code": "COMPOUND_KINEMATIC_CLIP",
+        }
 
     if raw_code == "MOLANG_QUERY_OR_LINK_BROKEN" or "molang" in raw_code.lower():
         return {"action": "compile_entity", "op": "repair_molang_and_links", "target": target, "default_expr": "0.0", "code": "MOLANG_QUERY_OR_LINK_BROKEN"}

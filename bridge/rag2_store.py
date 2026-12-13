@@ -27,7 +27,8 @@ RAG2_DOMAINS = (
 
 def ensure_rag2_db(db_path: Path = RAG2_DB_PATH) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30.0)
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS rag2_entries (
             id TEXT PRIMARY KEY,
@@ -164,6 +165,18 @@ def ensure_rag2_db(db_path: Path = RAG2_DB_PATH) -> sqlite3.Connection:
             error_code TEXT NOT NULL DEFAULT ''
         )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS release_stamps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            addon_name TEXT NOT NULL,
+            addon_path TEXT NOT NULL,
+            mcaddon_path TEXT NOT NULL DEFAULT '',
+            mcaddon_sha256 TEXT NOT NULL,
+            git_commit_sha TEXT NOT NULL DEFAULT '',
+            battery_gate_fingerprint TEXT NOT NULL,
+            timestamp TEXT NOT NULL
+        )"""
+    )
     conn.execute("CREATE INDEX IF NOT EXISTS ix_branch_tier ON branch_telemetry(tool_branch, model_tier)")
     conn.execute("CREATE INDEX IF NOT EXISTS ix_branch_err ON branch_telemetry(tool_branch, error_code)")
     # Schema migrations for existing DBs
@@ -192,6 +205,14 @@ def ensure_rag2_db(db_path: Path = RAG2_DB_PATH) -> sqlite3.Connection:
     })
     _ensure_columns(conn, "branch_telemetry", {
         "gbnf_forced_token_rate": "REAL NOT NULL DEFAULT 0.0",
+    })
+    _ensure_columns(conn, "adapter_eval_telemetry", {
+        "gbnf_forced_token_rate": "REAL NOT NULL DEFAULT 0.0",
+        "layer_scores_json": "TEXT NOT NULL DEFAULT '{}'",
+        "eval_mode": "TEXT NOT NULL DEFAULT 'mock'",
+        "json_parse_rate": "REAL NOT NULL DEFAULT -1.0",
+        "defect_code_accuracy": "REAL NOT NULL DEFAULT -1.0",
+        "entity_or_bone_accuracy": "REAL NOT NULL DEFAULT -1.0",
     })
     _ensure_columns(conn, "pure_steel", {
         "gate": "TEXT NOT NULL DEFAULT ''",
