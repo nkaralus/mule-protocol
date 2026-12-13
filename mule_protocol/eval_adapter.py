@@ -18,6 +18,7 @@ from mule_protocol.ticket import UNIFIED_SPATIAL_CODES, map_spatial_fault_code  
 LAYERS = ("L1_SYNTAX", "L2_GATE", "L3_VISUAL", "L4_RUNTIME_FIXTURE")
 MIN_OVERALL_IMPROVEMENT = 0.02   # +2.0%
 MAX_LAYER_REGRESSION = 0.01      # -1.0%
+MAX_CANARY_REGRESSION = 0.015    # -1.5%
 
 
 def build_stratified_holdout(
@@ -56,6 +57,9 @@ def build_stratified_holdout(
 def evaluate_gate(
     prod_scores: Dict[str, float],
     cand_scores: Dict[str, float],
+    *,
+    prod_canary: Optional[float] = None,
+    cand_canary: Optional[float] = None,
 ) -> Dict[str, Any]:
     prod_overall = float(prod_scores.get("overall", 0.0))
     cand_overall = float(cand_scores.get("overall", 0.0))
@@ -68,18 +72,29 @@ def evaluate_gate(
             if drop > MAX_LAYER_REGRESSION:
                 regressions.append({"layer": layer, "drop": drop, "max_allowed": MAX_LAYER_REGRESSION})
 
-    approved = (delta_overall >= MIN_OVERALL_IMPROVEMENT) and not regressions
+    canary_drop = None
+    if prod_canary is not None and cand_canary is not None:
+        canary_drop = round(float(prod_canary) - float(cand_canary), 6)
+
+    approved = (
+        (delta_overall >= MIN_OVERALL_IMPROVEMENT)
+        and not regressions
+        and (canary_drop is None or canary_drop <= MAX_CANARY_REGRESSION)
+    )
     reasons: List[str] = []
     if delta_overall < MIN_OVERALL_IMPROVEMENT:
         reasons.append(f"overall Pass@1 delta {delta_overall:+.4f} < required +{MIN_OVERALL_IMPROVEMENT:.4f}")
     for reg in regressions:
         reasons.append(f"layer {reg['layer']} regressed by {reg['drop']:.4f} > {MAX_LAYER_REGRESSION:.4f}")
+    if canary_drop is not None and canary_drop > MAX_CANARY_REGRESSION:
+        reasons.append(f"canary Pass@1 regressed by {canary_drop:.4f} > {MAX_CANARY_REGRESSION:.4f}")
 
     return {
         "approved": approved,
         "prod_overall": prod_overall,
         "cand_overall": cand_overall,
         "delta_overall": delta_overall,
+        "canary_drop": canary_drop,
         "regressions": regressions,
         "reasons": reasons,
     }
@@ -189,22 +204,29 @@ def run_eval(
     cand_adapter: str,
     holdout_path: Optional[Path] = None,
     sft_path: Optional[Path] = None,
+    canary_path: Optional[Path] = None,
     db_path: Path = RAG2_DB_PATH,
     predict_fn: Optional[Callable[[str, Dict[str, Any]], bool]] = None,
 ) -> Dict[str, Any]:
     hpath = holdout_path or (REPO_ROOT / "data" / "eval_holdout.jsonl")
     spath = sft_path or (REPO_ROOT / "data" / "pure_steel_sft.jsonl")
+    cpath = canary_path or (REPO_ROOT / "data" / "canary_bench.jsonl")
     holdout = build_stratified_holdout(spath, hpath)
+    canary_rows = [json.loads(l) for l in cpath.read_text(encoding="utf-8").splitlines() if l.strip()] if cpath.is_file() else []
+
     if predict_fn is None:
         def _default_predict(adapter: str, row: Dict[str, Any]) -> bool:
-            return bool(row.get("chosen")) and adapter != ""
+            return bool(row.get("chosen") or row.get("expected")) and adapter != ""
         predict_fn = _default_predict
 
     prod_full = _score_rows(holdout, prod_adapter, predict_fn)
     cand_full = _score_rows(holdout, cand_adapter, predict_fn)
+    prod_canary = (sum(1 for r in canary_rows if predict_fn(prod_adapter, r)) / len(canary_rows)) if canary_rows else None
+    cand_canary = (sum(1 for r in canary_rows if predict_fn(cand_adapter, r)) / len(canary_rows)) if canary_rows else None
+
     prod_scores = {k: v for k, v in prod_full.items() if k != "spatial"}
     cand_scores = {k: v for k, v in cand_full.items() if k != "spatial"}
-    verdict = evaluate_gate(prod_scores, cand_scores)
+    verdict = evaluate_gate(prod_scores, cand_scores, prod_canary=prod_canary, cand_canary=cand_canary)
     record_eval_telemetry(
         prod_adapter=prod_adapter,
         cand_adapter=cand_adapter,
@@ -220,6 +242,23 @@ def run_eval(
         "cand_scores": cand_scores,
         "spatial_scores": cand_full["spatial"],
         **verdict,
+    }
+
+
+def build_blind_vision_prompt(som_image_path: str, asset_spec: Dict[str, Any]) -> Dict[str, Any]:
+    """Build a blind Gemma 4 Vision Inspector payload: ONLY 2x2 SoM image + neutral asset spec.
+
+    Strips Builder patch rationales, diffs, and ground-truth fault labels to prevent confirmation bias.
+    """
+    neutral_keys = ("identifier", "kind", "bone_count", "texture_width", "texture_height", "stem")
+    neutral_spec = {k: asset_spec[k] for k in neutral_keys if k in asset_spec}
+    return {
+        "image": str(som_image_path),
+        "neutral_spec": neutral_spec,
+        "instruction": (
+            "Inspect the 2x2 Set-of-Mark view against the neutral asset spec. "
+            "Reply with ONLY JSON: {\"verdict\": \"APPROVE\"|\"REJECT\", \"code\": <string|null>, \"locus\": <object|null>}."
+        ),
     }
 
 

@@ -147,6 +147,20 @@ def ensure_rag2_db(db_path: Path = RAG2_DB_PATH) -> sqlite3.Connection:
             pass_at_1 REAL NOT NULL DEFAULT 1.0,
             retry_count INTEGER NOT NULL DEFAULT 0,
             latency_ms REAL NOT NULL DEFAULT 0.0,
+            error_code TEXT NOT NULL DEFAULT '',
+            gbnf_forced_token_rate REAL NOT NULL DEFAULT 0.0
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS gauntlet_telemetry (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            pass_at_1 REAL NOT NULL DEFAULT 1.0,
+            first_pass_mcaddon_yield REAL NOT NULL DEFAULT 0.0,
+            gbnf_forced_token_rate REAL NOT NULL DEFAULT 0.0,
+            latency_ms REAL NOT NULL DEFAULT 0.0,
             error_code TEXT NOT NULL DEFAULT ''
         )"""
     )
@@ -176,11 +190,17 @@ def ensure_rag2_db(db_path: Path = RAG2_DB_PATH) -> sqlite3.Connection:
         "builder_ai_family": "TEXT NOT NULL DEFAULT ''",
         "inspector_ai_family": "TEXT NOT NULL DEFAULT ''",
     })
+    _ensure_columns(conn, "branch_telemetry", {
+        "gbnf_forced_token_rate": "REAL NOT NULL DEFAULT 0.0",
+    })
     _ensure_columns(conn, "pure_steel", {
         "gate": "TEXT NOT NULL DEFAULT ''",
         "fix_formula": "TEXT NOT NULL DEFAULT ''",
         "golden_example_json": "TEXT NOT NULL DEFAULT '{}'",
         "frequency_count": "INTEGER NOT NULL DEFAULT 1",
+    })
+    _ensure_columns(conn, "branch_telemetry", {
+        "gbnf_forced_token_rate": "REAL NOT NULL DEFAULT 0.0",
     })
     conn.commit()
     return conn

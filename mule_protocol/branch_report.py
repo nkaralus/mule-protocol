@@ -38,6 +38,7 @@ def record_branch_event(
     retry_count: int = 0,
     latency_ms: float = 0.0,
     error_code: str = "",
+    gbnf_forced_token_rate: float = 0.0,
     session_id: str = "",
     db_path: Path = RAG2_DB_PATH,
 ) -> None:
@@ -46,8 +47,8 @@ def record_branch_event(
         conn.execute(
             """INSERT INTO branch_telemetry
                (timestamp, session_id, tool_branch, ai_family, model_tier, rung,
-                pass_at_1, retry_count, latency_ms, error_code)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                pass_at_1, retry_count, latency_ms, error_code, gbnf_forced_token_rate)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 datetime.now(timezone.utc).isoformat(),
                 session_id,
@@ -59,6 +60,7 @@ def record_branch_event(
                 int(retry_count),
                 float(latency_ms),
                 str(error_code or ""),
+                float(gbnf_forced_token_rate or 0.0),
             ),
         )
         conn.commit()

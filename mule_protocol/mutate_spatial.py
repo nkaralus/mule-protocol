@@ -126,6 +126,33 @@ def _verify_mutation_gate(model: Dict[str, Any], expected_code: str) -> Tuple[bo
         if not rep.ok and ("floating" in err_blob or "disconnected" in err_blob or "gap" in err_blob):
             return True, rep.errors[0]
         return False, "no detached/floating part detected"
+    if expected_code == "PBR_MISSING_COLOR":
+        if isinstance(model.get("minecraft:texture_set"), dict) and not model["minecraft:texture_set"].get("color"):
+            return True, "texture_set missing companion color PNG"
+        return False, "color present"
+    if expected_code == "MERS_CHANNEL_OUT_OF_RANGE":
+        if isinstance(model.get("_mers_meta"), dict) and model["_mers_meta"].get("out_of_range"):
+            return True, "MERS channel value or dimensions out of range"
+        return False, "MERS valid"
+    if expected_code == "UV_BLEED_OVERLAP":
+        if not rep.ok and "uv" in err_blob:
+            return True, rep.errors[0]
+        geos = model.get("minecraft:geometry") or []
+        bones = geos[0].get("bones", []) if geos else []
+        uvs = [tuple(c["uv"]) for b in bones for c in (b.get("cubes") or []) if isinstance(c.get("uv"), list)]
+        if len(uvs) != len(set(uvs)):
+            return True, "duplicate/overlapping UV island coordinates"
+        return False, "no UV overlap"
+    if expected_code == "MIRROR_INFLATE_TRAP":
+        geos = model.get("minecraft:geometry") or []
+        bones = geos[0].get("bones", []) if geos else []
+        for b in bones:
+            for c in b.get("cubes") or []:
+                if isinstance(c.get("inflate"), (int, float)) and c["inflate"] < 0:
+                    return True, f"negative inflate {c['inflate']} on {b.get('name')}"
+                if c.get("mirror") is True:
+                    return True, f"mirror=true UV distortion on {b.get('name')}"
+        return False, "no mirror/inflate trap"
     return False, "unknown expected_code"
 
 
@@ -200,6 +227,29 @@ def generate_mutations_for_geo(
             o1 = c1["origin"]
             c1["origin"] = [float(o1[0]), float(o1[1]) + 20.0 + off, float(o1[2])]
             candidates.append(("DETACHED_HIERARCHY", f"detach_{off}", m))
+
+    # 5. UV_BLEED_OVERLAP (collide two cube UVs on same origin)
+    if len(cube_bones) >= 2:
+        b0_idx, _ = cube_bones[0]
+        b1_idx, _ = cube_bones[1]
+        u0 = model["minecraft:geometry"][0]["bones"][b0_idx]["cubes"][0].get("uv", [0, 0])
+        m = copy.deepcopy(model)
+        m["minecraft:geometry"][0]["bones"][b1_idx]["cubes"][0]["uv"] = list(u0) if isinstance(u0, list) else [0, 0]
+        candidates.append(("UV_BLEED_OVERLAP", "uv_overlap", m))
+
+    # 6. MIRROR_INFLATE_TRAP (negative inflate and mirror=true)
+    if cube_bones:
+        b0_idx, _ = cube_bones[0]
+        m_inf = copy.deepcopy(model)
+        m_inf["minecraft:geometry"][0]["bones"][b0_idx]["cubes"][0]["inflate"] = -0.5
+        candidates.append(("MIRROR_INFLATE_TRAP", "negative_inflate", m_inf))
+        m_mir = copy.deepcopy(model)
+        m_mir["minecraft:geometry"][0]["bones"][b0_idx]["cubes"][0]["mirror"] = True
+        candidates.append(("MIRROR_INFLATE_TRAP", "mirror_flip", m_mir))
+
+    # 7. PBR_MISSING_COLOR & MERS_CHANNEL_OUT_OF_RANGE
+    candidates.append(("PBR_MISSING_COLOR", "missing_color_png", {"format_version": "1.21.30", "minecraft:texture_set": {"metalness_emissive_roughness": "tex_mers"}}))
+    candidates.append(("MERS_CHANNEL_OUT_OF_RANGE", "mers_oob", {"format_version": "1.21.30", "minecraft:texture_set": {"color": "tex", "metalness_emissive_roughness": "tex_mers"}, "_mers_meta": {"out_of_range": True}}))
 
     accepted: List[Dict[str, Any]] = []
     clean_som_path = ""

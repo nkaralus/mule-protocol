@@ -50,7 +50,7 @@ def test_bedrock_counterfactual_mutations_cover_all_4_codes() -> None:
         },
     )
     codes = {p["error_code"] for p in pairs}
-    assert codes == {"AABB_INTERSECTION", "COPLANAR_Z_FIGHT", "VIEWPORT_BOUNDS_CLIP", "DETACHED_HIERARCHY"}
+    assert {"AABB_INTERSECTION", "COPLANAR_Z_FIGHT", "VIEWPORT_BOUNDS_CLIP", "DETACHED_HIERARCHY"} <= codes
     assert all(p["source"] == "counterfactual_mutator" for p in pairs)
     z_pair = next(p for p in pairs if p["error_code"] == "COPLANAR_Z_FIGHT")
     assert z_pair["curriculum_weight"] == round(0.85 * 2.0, 4)
@@ -73,7 +73,7 @@ def test_adapter_eval_telemetry_persists_and_scales_multipliers(tmp_path: Path) 
         holdout_path=holdout_path,
         sft_path=sft_path,
         db_path=db_path,
-        predict_fn=lambda adapter, row: row["error_code"] == "AABB_INTERSECTION" if adapter == "cand" else False,
+        predict_fn=lambda adapter, row: row.get("error_code") == "AABB_INTERSECTION" if adapter == "cand" else False,
     )
     assert res["approved"] is True
     mults = eval_adapter.latest_spatial_multipliers(db_path=db_path)

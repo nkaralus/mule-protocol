@@ -20,7 +20,14 @@ from typing import Any, Dict, Optional
 from . import load_spec
 from .validator import _DEFAULT_MAX_ITEMS, _DEFAULT_MAX_STR
 
-__all__ = ["to_json_schema", "to_gbnf", "regex_to_gbnf", "compile_clamps_from_ticket"]
+__all__ = ["to_json_schema", "to_gbnf", "regex_to_gbnf", "compile_clamps_from_ticket", "compute_gbnf_forced_token_rate"]
+
+
+def compute_gbnf_forced_token_rate(forced_tokens: int, total_tokens: int) -> float:
+    """Return forced_tokens / total_tokens clamped to [0.0, 1.0]."""
+    if total_tokens <= 0:
+        return 0.0
+    return round(max(0.0, min(1.0, float(forced_tokens) / float(total_tokens))), 4)
 
 _DQ = r'"\""'
 _PRINTABLE = r"[\x20\x21\x23-\x5b\x5d-\x7e]"  # printable ASCII minus " and \

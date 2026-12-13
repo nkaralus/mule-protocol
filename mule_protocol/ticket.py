@@ -305,10 +305,23 @@ def synthesize_patch_from_ticket(ticket: Dict[str, Any]) -> Optional[Dict[str, A
     locus = ticket.get("locus") or {}
     raw_code = str(fault.get("code") or "")
     msg = str(fault.get("message") or "")
-    code = map_spatial_fault_code(raw_code, msg)
     target = str(locus.get("entity_or_bone") or "")
     measured = locus.get("measured")
     expected = locus.get("expected_bound")
+
+    if raw_code == "PBR_MISSING_COLOR" or "pbr_missing_color" in raw_code.lower():
+        return {"action": "paint_pbr", "op": "ship_color_png", "target": target, "code": "PBR_MISSING_COLOR"}
+
+    if raw_code == "MERS_CHANNEL_OUT_OF_RANGE" or "mers_channel" in raw_code.lower():
+        return {"action": "paint_pbr", "op": "normalize_mers_channels", "target": target, "code": "MERS_CHANNEL_OUT_OF_RANGE", "bounds": [0, 255]}
+
+    if raw_code == "UV_BLEED_OVERLAP" or "uv_bleed" in raw_code.lower():
+        return {"action": "patch_rig", "op": "pack_uv_islands", "target": target, "code": "UV_BLEED_OVERLAP", "margin_px": 1}
+
+    if raw_code == "MIRROR_INFLATE_TRAP" or "mirror_inflate" in raw_code.lower():
+        return {"action": "patch_rig", "op": "clear_mirror_and_clamp_inflate", "target": target, "code": "MIRROR_INFLATE_TRAP", "mirror": False, "inflate_min": 0.0}
+
+    code = map_spatial_fault_code(raw_code, msg)
 
     if code == "AABB_INTERSECTION":
         overlap = 0.25
@@ -390,5 +403,17 @@ def synthesize_patch_from_ticket(ticket: Dict[str, Any]) -> Optional[Dict[str, A
             "origin": parent_anchor,
             "min_overlap_px": 0.5,
         }
+
+    if raw_code == "PBR_MISSING_COLOR" or "pbr_missing_color" in raw_code.lower():
+        return {"action": "paint_pbr", "op": "ship_color_png", "target": target, "code": "PBR_MISSING_COLOR"}
+
+    if raw_code == "MERS_CHANNEL_OUT_OF_RANGE" or "mers_channel" in raw_code.lower():
+        return {"action": "paint_pbr", "op": "normalize_mers_channels", "target": target, "code": "MERS_CHANNEL_OUT_OF_RANGE", "bounds": [0, 255]}
+
+    if raw_code == "UV_BLEED_OVERLAP" or "uv_bleed" in raw_code.lower():
+        return {"action": "patch_rig", "op": "pack_uv_islands", "target": target, "code": "UV_BLEED_OVERLAP", "margin_px": 1}
+
+    if raw_code == "MIRROR_INFLATE_TRAP" or "mirror_inflate" in raw_code.lower():
+        return {"action": "patch_rig", "op": "clear_mirror_and_clamp_inflate", "target": target, "code": "MIRROR_INFLATE_TRAP", "mirror": False, "inflate_min": 0.0}
 
     return None

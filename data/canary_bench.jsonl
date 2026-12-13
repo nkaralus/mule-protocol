@@ -1,0 +1,10 @@
+{"id":"canary-py-1","domain":"coding","prompt":"Return a sorted list of unique even integers from nums = [4, 2, 4, 1, 6].","expected":"[2, 4, 6]"}
+{"id":"canary-py-2","domain":"coding","prompt":"Compute the Euclidean distance between (0, 0) and (3, 4).","expected":"5.0"}
+{"id":"canary-json-1","domain":"json_contract","prompt":"Emit a valid single-line MuleTaskBlock JSON with op='bind_move', subnet='10.1.1.0/24', target='%Player', ref='10.1.1.10'.","expected":"{\"frame_id\":\"0x0001\",\"time_slot\":\"SLOT_3_EXECUTE\",\"subnet\":\"10.1.1.0/24\",\"op\":\"bind_move\",\"target\":\"%Player\",\"ref\":\"10.1.1.10\",\"exclude\":[\"untyped_variables\"]}"}
+{"id":"canary-json-2","domain":"json_contract","prompt":"Verify that NaN and Infinity are forbidden in strict Mule JSON.","expected":"forbidden"}
+{"id":"canary-bedrock-1","domain":"bedrock_schema","prompt":"What format_version does texture_set.json use in bedrock-forge-2?","expected":"1.21.30"}
+{"id":"canary-bedrock-2","domain":"bedrock_schema","prompt":"Which relief layer should be wired in .texture_set.json alongside color and metalness_emissive_roughness?","expected":"normal"}
+{"id":"canary-bedrock-3","domain":"bedrock_schema","prompt":"What is the maximum single-block bound in px for model_validate(kind='block')?","expected":"30"}
+{"id":"canary-bedrock-4","domain":"bedrock_schema","prompt":"Which direction does FRONT face in Bedrock .geo.json?","expected":"-Z"}
+{"id":"canary-bedrock-5","domain":"bedrock_schema","prompt":"What is the maximum allowed minecraft:light_emission on a point_light block?","expected":"11"}
+{"id":"canary-bedrock-6","domain":"bedrock_schema","prompt":"Which @minecraft/server API channel is allowed in bedrock-forge-2?","expected":"stable"}
