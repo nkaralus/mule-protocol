@@ -61,6 +61,10 @@ trainer.train()
 "@
         & $PyExe -c $trainCode
         if ($LASTEXITCODE -ne 0) { throw "QLoRA training failed ($LASTEXITCODE)" }
+
+        Write-Host "[Smelt Mode] Running Post-QLoRA Benchmark Gate (eval_adapter)..." -ForegroundColor Cyan
+        & $PyExe -m mule_protocol.eval_adapter --prod current_prod_adapter --cand data/qlora_out
+        if ($LASTEXITCODE -ne 0) { throw "Adapter promotion rejected by eval_adapter ($LASTEXITCODE)" }
     }
 
     Write-Host "[Forge Mode] Re-indexing RAG 2..." -ForegroundColor Green

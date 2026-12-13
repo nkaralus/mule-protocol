@@ -131,6 +131,14 @@ def ensure_rag2_db(db_path: Path = RAG2_DB_PATH) -> sqlite3.Connection:
         "frequency_count": "INTEGER NOT NULL DEFAULT 1",
         "trajectory_steps_json": "TEXT NOT NULL DEFAULT '[]'",
         "replay_verified": "INTEGER NOT NULL DEFAULT 0",
+        "ticket_status": "TEXT NOT NULL DEFAULT 'OPEN'",
+        "builder_ai_family": "TEXT NOT NULL DEFAULT ''",
+        "inspector_ai_family": "TEXT NOT NULL DEFAULT ''",
+    })
+    _ensure_columns(conn, "scrapyard", {
+        "ticket_status": "TEXT NOT NULL DEFAULT 'OPEN'",
+        "builder_ai_family": "TEXT NOT NULL DEFAULT ''",
+        "inspector_ai_family": "TEXT NOT NULL DEFAULT ''",
     })
     _ensure_columns(conn, "pure_steel", {
         "gate": "TEXT NOT NULL DEFAULT ''",

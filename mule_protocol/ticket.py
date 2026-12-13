@@ -18,6 +18,27 @@ from bridge.rag2_store import RAG2_DB_PATH, ensure_rag2_db  # noqa: E402
 
 SCHEMA_VERSION = "mule.shop_ticket/v1"
 VALID_LAYERS = ("L1_SYNTAX", "L2_GATE", "L3_VISUAL", "L4_RUNTIME_FIXTURE")
+UNIFIED_SPATIAL_CODES = (
+    "AABB_INTERSECTION",
+    "COPLANAR_Z_FIGHT",
+    "VIEWPORT_BOUNDS_CLIP",
+    "DETACHED_HIERARCHY",
+)
+TICKET_STATUSES = ("OPEN", "PATCHED", "DUAL_VERIFIED", "PURE_STEEL", "QUARANTINED")
+
+
+def map_spatial_fault_code(raw_code: str, message: str = "") -> str:
+    """Map engine-specific Bedrock/subnetbus/Godot fault codes to the 4 unified spatial fault codes."""
+    blob = f"{raw_code} {message}".lower()
+    if any(k in blob for k in ("z_fight", "z-fight", "coplanar", "z_index", "coplanar_z_fight")):
+        return "COPLANAR_Z_FIGHT"
+    if any(k in blob for k in ("solid_overlap", "aabb_intersection", "interpenetr", "penetrat", "tunnel", "collide")):
+        return "AABB_INTERSECTION"
+    if any(k in blob for k in ("viewport", "camera", "clamp", "uv", "bound", "scale_bound", "viewport_bounds_clip")):
+        return "VIEWPORT_BOUNDS_CLIP"
+    if any(k in blob for k in ("floating", "detached", "missing parent", "uncommitted", "orphan", "drift", "stop_decay", "detached_hierarchy")):
+        return "DETACHED_HIERARCHY"
+    return raw_code or "DETACHED_HIERARCHY"
 
 
 @dataclass
