@@ -322,17 +322,23 @@ def synthesize_patch_from_ticket(ticket: Dict[str, Any]) -> Optional[Dict[str, A
     measured = locus.get("measured")
     expected = locus.get("expected_bound")
 
+    if raw_code == "ORPHAN_TEMP_FILE":
+        return {"action": "fs_cleanup", "op": "unlink_orphan_temp", "target": target, "target_file": str(locus.get("target_file") or ""), "code": "ORPHAN_TEMP_FILE"}
+
+    if raw_code == "Z_FIGHTING":
+        return {"action": "patch_rig", "op": "offset_coplanar_face", "target": target, "offset_px": 0.002, "delta": [0.0, 0.0, 0.002], "code": "Z_FIGHTING"}
+
     if raw_code == "PBR_MISSING_COLOR" or "pbr_missing_color" in raw_code.lower():
-        return {"action": "paint_pbr", "op": "ship_color_png", "target": target, "code": "PBR_MISSING_COLOR"}
+        return {"action": "paint_pbr", "op": "ship_color_png", "target": target, "target_file": str(locus.get("target_file") or ""), "code": "PBR_MISSING_COLOR"}
 
     if raw_code == "MERS_CHANNEL_OUT_OF_RANGE" or "mers_channel" in raw_code.lower():
-        return {"action": "paint_pbr", "op": "normalize_mers_channels", "target": target, "code": "MERS_CHANNEL_OUT_OF_RANGE", "bounds": [0, 255]}
+        return {"action": "paint_pbr", "op": "normalize_mers_channels", "target": target, "target_file": str(locus.get("target_file") or ""), "code": "MERS_CHANNEL_OUT_OF_RANGE", "bounds": [0, 255]}
 
     if raw_code == "UV_BLEED_OVERLAP" or "uv_bleed" in raw_code.lower():
-        return {"action": "patch_rig", "op": "pack_uv_islands", "target": target, "code": "UV_BLEED_OVERLAP", "margin_px": 1}
+        return {"action": "patch_rig", "op": "pack_uv_islands", "target": target, "target_file": str(locus.get("target_file") or ""), "code": "UV_BLEED_OVERLAP", "margin_px": 1}
 
     if raw_code == "MIRROR_INFLATE_TRAP" or "mirror_inflate" in raw_code.lower():
-        return {"action": "patch_rig", "op": "clear_mirror_and_clamp_inflate", "target": target, "code": "MIRROR_INFLATE_TRAP", "mirror": False, "inflate_min": 0.0}
+        return {"action": "patch_rig", "op": "clear_mirror_and_clamp_inflate", "target": target, "target_file": str(locus.get("target_file") or ""), "code": "MIRROR_INFLATE_TRAP", "mirror": False, "strip_mirror_if_inflated": True, "inflate_min": 0.0}
 
     if raw_code == "HIERARCHY_CYCLE_OR_ORPHAN" or "hierarchy_cycle" in raw_code.lower():
         return {"action": "patch_rig", "op": "reparent_bone", "target": target, "parent": "root", "code": "HIERARCHY_CYCLE_OR_ORPHAN"}
@@ -440,16 +446,22 @@ def synthesize_patch_from_ticket(ticket: Dict[str, Any]) -> Optional[Dict[str, A
             "min_overlap_px": 0.5,
         }
 
+    if raw_code == "ORPHAN_TEMP_FILE":
+        return {"action": "fs_cleanup", "op": "unlink_orphan_temp", "target": target, "target_file": str(locus.get("target_file") or ""), "code": "ORPHAN_TEMP_FILE"}
+
+    if raw_code == "Z_FIGHTING":
+        return {"action": "patch_rig", "op": "offset_coplanar_face", "target": target, "offset_px": 0.002, "delta": [0.0, 0.0, 0.002], "code": "Z_FIGHTING"}
+
     if raw_code == "PBR_MISSING_COLOR" or "pbr_missing_color" in raw_code.lower():
-        return {"action": "paint_pbr", "op": "ship_color_png", "target": target, "code": "PBR_MISSING_COLOR"}
+        return {"action": "paint_pbr", "op": "ship_color_png", "target": target, "target_file": str(locus.get("target_file") or ""), "code": "PBR_MISSING_COLOR"}
 
     if raw_code == "MERS_CHANNEL_OUT_OF_RANGE" or "mers_channel" in raw_code.lower():
-        return {"action": "paint_pbr", "op": "normalize_mers_channels", "target": target, "code": "MERS_CHANNEL_OUT_OF_RANGE", "bounds": [0, 255]}
+        return {"action": "paint_pbr", "op": "normalize_mers_channels", "target": target, "target_file": str(locus.get("target_file") or ""), "code": "MERS_CHANNEL_OUT_OF_RANGE", "bounds": [0, 255]}
 
     if raw_code == "UV_BLEED_OVERLAP" or "uv_bleed" in raw_code.lower():
-        return {"action": "patch_rig", "op": "pack_uv_islands", "target": target, "code": "UV_BLEED_OVERLAP", "margin_px": 1}
+        return {"action": "patch_rig", "op": "pack_uv_islands", "target": target, "target_file": str(locus.get("target_file") or ""), "code": "UV_BLEED_OVERLAP", "margin_px": 1}
 
     if raw_code == "MIRROR_INFLATE_TRAP" or "mirror_inflate" in raw_code.lower():
-        return {"action": "patch_rig", "op": "clear_mirror_and_clamp_inflate", "target": target, "code": "MIRROR_INFLATE_TRAP", "mirror": False, "inflate_min": 0.0}
+        return {"action": "patch_rig", "op": "clear_mirror_and_clamp_inflate", "target": target, "target_file": str(locus.get("target_file") or ""), "code": "MIRROR_INFLATE_TRAP", "mirror": False, "strip_mirror_if_inflated": True, "inflate_min": 0.0}
 
     return None
