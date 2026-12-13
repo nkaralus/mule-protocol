@@ -1,5 +1,12 @@
 """Keep bridge tests away from the real DLQ, mode file and node URLs."""
+import sys
+from pathlib import Path
+
 import pytest
+
+ROOT = str(Path(__file__).resolve().parent.parent)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
 
 @pytest.fixture(autouse=True)

@@ -116,6 +116,25 @@ def ensure_rag2_db(db_path: Path = RAG2_DB_PATH) -> sqlite3.Connection:
             golden_packet_json
         )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS adapter_eval_telemetry (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            evaluated_at TEXT NOT NULL,
+            prod_adapter TEXT NOT NULL,
+            cand_adapter TEXT NOT NULL,
+            overall_pass_at_1 REAL NOT NULL,
+            delta_vs_prod REAL NOT NULL,
+            approved INTEGER NOT NULL,
+            aabb_intersection_pass_at_1 REAL NOT NULL DEFAULT 1.0,
+            aabb_intersection_miss_rate REAL NOT NULL DEFAULT 0.0,
+            coplanar_z_fight_pass_at_1 REAL NOT NULL DEFAULT 1.0,
+            coplanar_z_fight_miss_rate REAL NOT NULL DEFAULT 0.0,
+            viewport_bounds_clip_pass_at_1 REAL NOT NULL DEFAULT 1.0,
+            viewport_bounds_clip_miss_rate REAL NOT NULL DEFAULT 0.0,
+            detached_hierarchy_pass_at_1 REAL NOT NULL DEFAULT 1.0,
+            detached_hierarchy_miss_rate REAL NOT NULL DEFAULT 0.0
+        )"""
+    )
     # Schema migrations for existing DBs
     _ensure_columns(conn, "scrapyard", {
         "engine": "TEXT NOT NULL DEFAULT 'bedrock-forge-2'",

@@ -15,10 +15,11 @@ dependencies = []
 dev = ["pytest", "jsonschema"]
 
 [tool.setuptools]
-packages = ["mule", "mule_protocol"]
+packages = ["mule", "mule_protocol", "bridge"]
 
 [tool.setuptools.package-data]
 mule = ["spec/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]

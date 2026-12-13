@@ -20,6 +20,8 @@ if str(REPO_ROOT) not in sys.path:
 from bridge.rag2_store import RAG2_DB_PATH, ensure_rag2_db  # noqa: E402
 from mule import load_spec  # noqa: E402
 from mule.prompt import build_messages  # noqa: E402
+from mule_protocol.eval_adapter import latest_spatial_multipliers  # noqa: E402
+from mule_protocol.ticket import UNIFIED_SPATIAL_CODES, map_spatial_fault_code  # noqa: E402
 
 SYNTAX_CODES = {"MULE", "H_PARAM", "JSON_ERROR", "FRAME", "REJECTED_BLOCK", "INVALID_SCHEMA", "L1_SLOT_SYNTAX"}
 
@@ -51,12 +53,18 @@ def compute_curriculum_weight(
     ai_family: str = "",
     builder_ai_family: str = "",
     inspector_ai_family: str = "",
+    error_code: str = "",
+    spatial_multipliers: Optional[Dict[str, float]] = None,
 ) -> float:
     w = LAYER_WEIGHTS.get(layer, 2.5)
     if builder_ai_family and inspector_ai_family and builder_ai_family != inspector_ai_family:
         w *= 1.5
     if ai_family == "issue_hunter":
         w *= 1.25
+    if spatial_multipliers and error_code:
+        scode = map_spatial_fault_code(error_code)
+        if scode in UNIFIED_SPATIAL_CODES:
+            w *= float(spatial_multipliers.get(scode, 1.0))
     return round(w, 4)
 
 
@@ -110,10 +118,14 @@ def export_all(
         conn.close()
 
     spec = load_spec()
+    spatial_mults = latest_spatial_multipliers(db_path)
     sft_records: List[Dict[str, Any]] = []
     for pid, tool, ecode, title, rule, rej_json, ch_json, working, gate, fix_formula, afam, bfam, ifam in pure_rows:
         layer = infer_layer(ecode, gate)
-        weight = compute_curriculum_weight(layer, ai_family=afam, builder_ai_family=bfam, inspector_ai_family=ifam)
+        weight = compute_curriculum_weight(
+            layer, ai_family=afam, builder_ai_family=bfam, inspector_ai_family=ifam,
+            error_code=ecode, spatial_multipliers=spatial_mults,
+        )
         intent = f"{tool}: {fix_formula or rule}"[:480]
         gemma_msgs = build_messages(
             intent, frame_id="0x2001", subnet="10.2.2.0/24",
@@ -151,7 +163,10 @@ def export_all(
             return
         seen_ids.add(rid)
         layer = infer_layer(ecode)
-        weight = compute_curriculum_weight(layer, ai_family=afam, builder_ai_family=bfam, inspector_ai_family=ifam)
+        weight = compute_curriculum_weight(
+            layer, ai_family=afam, builder_ai_family=bfam, inspector_ai_family=ifam,
+            error_code=ecode, spatial_multipliers=spatial_mults,
+        )
         prompt_msgs = build_messages(
             f"Fix {tool} ({ecode or 'GATE'}): {rule}"[:480],
             frame_id="0x2001", subnet="10.2.2.0/24",
