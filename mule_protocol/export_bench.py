@@ -54,6 +54,9 @@ def compute_curriculum_weight(
     builder_ai_family: str = "",
     inspector_ai_family: str = "",
     error_code: str = "",
+    source: str = "",
+    tool_branch: str = "",
+    caged_branches: Optional[set] = None,
     spatial_multipliers: Optional[Dict[str, float]] = None,
 ) -> float:
     w = LAYER_WEIGHTS.get(layer, 2.5)
@@ -61,6 +64,10 @@ def compute_curriculum_weight(
         w *= 1.5
     if ai_family == "issue_hunter":
         w *= 1.25
+    if source in ("production_addon_harvest", "organic"):
+        w *= 1.5
+    if caged_branches and tool_branch in caged_branches:
+        w *= 1.5
     if spatial_multipliers and error_code:
         scode = map_spatial_fault_code(error_code)
         if scode in UNIFIED_SPATIAL_CODES:
@@ -103,14 +110,15 @@ def export_all(
         pure_rows = conn.execute(
             """SELECT p.id, p.tool_name, p.error_code, p.title, p.root_cause_rule,
                       p.rejected_args_json, p.chosen_args_json, p.working_json_or_code, p.gate, p.fix_formula,
-                      COALESCE(b.ai_family, ''), COALESCE(b.builder_ai_family, ''), COALESCE(b.inspector_ai_family, '')
+                      COALESCE(b.ai_family, ''), COALESCE(b.builder_ai_family, ''), COALESCE(b.inspector_ai_family, ''),
+                      COALESCE(b.source, '')
                FROM pure_steel p
                LEFT JOIN bloom_steel b ON b.id = p.bloom_id
                ORDER BY p.frequency_count DESC, p.promoted_at DESC"""
         ).fetchall()
         bloom_dpo_rows = conn.execute(
             """SELECT id, tool_name, error_code, root_cause_rule, rejected_args_json, chosen_args_json,
-                      ai_family, builder_ai_family, inspector_ai_family
+                      ai_family, builder_ai_family, inspector_ai_family, source
                FROM bloom_steel WHERE ingot_type = 'dpo_single' AND status = 'pending'
                ORDER BY frequency_count DESC, created_at DESC"""
         ).fetchall()
@@ -119,12 +127,21 @@ def export_all(
 
     spec = load_spec()
     spatial_mults = latest_spatial_multipliers(db_path)
+    caged_branches: set = set()
+    routing_p = REPO_ROOT / "data" / "branch_routing.json"
+    if routing_p.is_file():
+        try:
+            caged_branches = set(json.loads(routing_p.read_text(encoding="utf-8")).get("caged_branches") or [])
+        except Exception:
+            pass
+
     sft_records: List[Dict[str, Any]] = []
-    for pid, tool, ecode, title, rule, rej_json, ch_json, working, gate, fix_formula, afam, bfam, ifam in pure_rows:
+    for pid, tool, ecode, title, rule, rej_json, ch_json, working, gate, fix_formula, afam, bfam, ifam, src in pure_rows:
         layer = infer_layer(ecode, gate)
         weight = compute_curriculum_weight(
             layer, ai_family=afam, builder_ai_family=bfam, inspector_ai_family=ifam,
-            error_code=ecode, spatial_multipliers=spatial_mults,
+            error_code=ecode, source=src, tool_branch=tool, caged_branches=caged_branches,
+            spatial_multipliers=spatial_mults,
         )
         intent = f"{tool}: {fix_formula or rule}"[:480]
         gemma_msgs = build_messages(
@@ -158,14 +175,15 @@ def export_all(
     gate_records: List[Dict[str, Any]] = []
     seen_ids = set()
 
-    def _add_dpo(rid: str, tool: str, ecode: str, rule: str, rej: str, ch: str, afam: str, bfam: str, ifam: str) -> None:
+    def _add_dpo(rid: str, tool: str, ecode: str, rule: str, rej: str, ch: str, afam: str, bfam: str, ifam: str, src: str = "") -> None:
         if rid in seen_ids:
             return
         seen_ids.add(rid)
         layer = infer_layer(ecode)
         weight = compute_curriculum_weight(
             layer, ai_family=afam, builder_ai_family=bfam, inspector_ai_family=ifam,
-            error_code=ecode, spatial_multipliers=spatial_mults,
+            error_code=ecode, source=src, tool_branch=tool, caged_branches=caged_branches,
+            spatial_multipliers=spatial_mults,
         )
         prompt_msgs = build_messages(
             f"Fix {tool} ({ecode or 'GATE'}): {rule}"[:480],
@@ -190,10 +208,10 @@ def export_all(
         else:
             gate_records.append(rec)
 
-    for pid, tool, ecode, _, rule, rej, ch, working, _, _, afam, bfam, ifam in pure_rows:
-        _add_dpo(pid, tool, ecode, rule, rej, ch if (ch and ch != "{}") else working, afam, bfam, ifam)
-    for bid, tool, ecode, rule, rej, ch, afam, bfam, ifam in bloom_dpo_rows:
-        _add_dpo(bid, tool, ecode, rule, rej, ch, afam, bfam, ifam)
+    for pid, tool, ecode, _, rule, rej, ch, working, _, _, afam, bfam, ifam, src in pure_rows:
+        _add_dpo(pid, tool, ecode, rule, rej, ch if (ch and ch != "{}") else working, afam, bfam, ifam, src)
+    for bid, tool, ecode, rule, rej, ch, afam, bfam, ifam, src in bloom_dpo_rows:
+        _add_dpo(bid, tool, ecode, rule, rej, ch, afam, bfam, ifam, src)
 
     def _write_jsonl(p: Path, items: List[Dict[str, Any]]) -> None:
         lines = [json.dumps(x, ensure_ascii=False) for x in items]

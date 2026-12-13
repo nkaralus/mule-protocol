@@ -1,0 +1,116 @@
+"""4-Quadrant gbnf_forced_token_rate Policy Compiler (python -m mule_protocol.branch_policy)."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from bridge.rag2_store import RAG2_DB_PATH, ensure_rag2_db  # noqa: E402
+
+
+def classify_quadrant(pass_at_1: float, forced_rate: float) -> Dict[str, Any]:
+    """Classify (Pass@1, gbnf_forced_token_rate) into Q1..Q4 policy."""
+    if pass_at_1 >= 0.85 and forced_rate <= 0.15:
+        return {"quadrant": "Q1", "mode": "local_locked", "rung": 1, "weight_multiplier": 1.0}
+    if pass_at_1 >= 0.85 and forced_rate > 0.15:
+        return {"quadrant": "Q2", "mode": "local_caged", "rung": 1, "weight_multiplier": 1.5, "tighten_clamps": True}
+    if pass_at_1 < 0.65 and forced_rate <= 0.15:
+        return {"quadrant": "Q3", "mode": "rung2_escalate", "rung": 2, "weight_multiplier": 1.25, "boost_counterfactual": True}
+    if pass_at_1 < 0.65 and forced_rate > 0.15:
+        return {"quadrant": "Q4", "mode": "missing_jig", "rung": 2, "weight_multiplier": 1.5, "alert": "MISSING_JIG_ALERT"}
+    return {"quadrant": "MID", "mode": "hybrid", "rung": 1, "weight_multiplier": 1.0}
+
+
+def compile_branch_policy(
+    *,
+    db_path: Path = RAG2_DB_PATH,
+    out_paths: Optional[List[Path]] = None,
+) -> Dict[str, Any]:
+    """Read branch_telemetry & gauntlet_telemetry and compile data/branch_routing.json across Q1..Q4."""
+    conn = ensure_rag2_db(db_path)
+    agg: Dict[str, Dict[str, float]] = {}
+    try:
+        for branch, avg_p1, avg_rate, cnt in conn.execute(
+            """SELECT tool_branch, AVG(pass_at_1), AVG(gbnf_forced_token_rate), COUNT(*)
+               FROM branch_telemetry GROUP BY tool_branch"""
+        ).fetchall():
+            agg[branch] = {"p1": float(avg_p1 or 0.0), "rate": float(avg_rate or 0.0), "n": int(cnt)}
+
+        for stage, avg_p1, avg_rate, cnt in conn.execute(
+            """SELECT stage, AVG(pass_at_1), AVG(gbnf_forced_token_rate), COUNT(*)
+               FROM gauntlet_telemetry GROUP BY stage"""
+        ).fetchall():
+            if stage in agg:
+                n0 = agg[stage]["n"]
+                n1 = int(cnt)
+                tot = n0 + n1
+                agg[stage] = {
+                    "p1": (agg[stage]["p1"] * n0 + float(avg_p1 or 0.0) * n1) / tot,
+                    "rate": (agg[stage]["rate"] * n0 + float(avg_rate or 0.0) * n1) / tot,
+                    "n": tot,
+                }
+            else:
+                agg[stage] = {"p1": float(avg_p1 or 0.0), "rate": float(avg_rate or 0.0), "n": int(cnt)}
+    finally:
+        conn.close()
+
+    routing: Dict[str, Dict[str, Any]] = {}
+    alerts: List[Dict[str, Any]] = []
+    caged_branches: List[str] = []
+    for branch, stats in sorted(agg.items()):
+        p1 = round(stats["p1"], 4)
+        rate = round(stats["rate"], 4)
+        pol = classify_quadrant(p1, rate)
+        routing[branch] = {
+            **pol,
+            "pass_at_1": p1,
+            "gbnf_forced_token_rate": rate,
+            "calls": int(stats["n"]),
+        }
+        if pol["mode"] == "local_caged":
+            caged_branches.append(branch)
+        if pol.get("alert") == "MISSING_JIG_ALERT":
+            alerts.append({"tool_branch": branch, "pass_at_1": p1, "gbnf_forced_token_rate": rate, "alert": "MISSING_JIG_ALERT"})
+
+    doc = {
+        "ok": True,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "routing": routing,
+        "caged_branches": caged_branches,
+        "alerts": alerts,
+    }
+    targets = out_paths
+    if targets is None:
+        targets = [REPO_ROOT / "data" / "branch_routing.json"]
+        bf2_data = REPO_ROOT.parent / "bedrock-forge-2" / "data"
+        if (REPO_ROOT.parent / "bedrock-forge-2").is_dir():
+            targets.append(bf2_data / "branch_routing.json")
+    for p in targets:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(doc, indent=2), encoding="utf-8", newline="\n")
+
+    return {**doc, "out_paths": [str(p) for p in targets]}
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="4-Quadrant gbnf_forced_token_rate Policy Compiler.")
+    parser.add_argument("--db", default="")
+    parser.add_argument("--out", default="")
+    args = parser.parse_args(argv)
+    res = compile_branch_policy(
+        db_path=Path(args.db) if args.db else RAG2_DB_PATH,
+        out_paths=[Path(args.out)] if args.out else None,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

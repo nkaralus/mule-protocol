@@ -24,6 +24,12 @@ UNIFIED_SPATIAL_CODES = (
     "VIEWPORT_BOUNDS_CLIP",
     "DETACHED_HIERARCHY",
 )
+KINEMATIC_MOLANG_CODES = (
+    "HIERARCHY_CYCLE_OR_ORPHAN",
+    "PIVOT_SOCKET_DETACH",
+    "COMPOUND_KINEMATIC_CLIP",
+    "MOLANG_QUERY_OR_LINK_BROKEN",
+)
 TICKET_STATUSES = ("OPEN", "PATCHED", "DUAL_VERIFIED", "PURE_STEEL", "QUARANTINED")
 
 
@@ -320,6 +326,21 @@ def synthesize_patch_from_ticket(ticket: Dict[str, Any]) -> Optional[Dict[str, A
 
     if raw_code == "MIRROR_INFLATE_TRAP" or "mirror_inflate" in raw_code.lower():
         return {"action": "patch_rig", "op": "clear_mirror_and_clamp_inflate", "target": target, "code": "MIRROR_INFLATE_TRAP", "mirror": False, "inflate_min": 0.0}
+
+    if raw_code == "HIERARCHY_CYCLE_OR_ORPHAN" or "hierarchy_cycle" in raw_code.lower():
+        return {"action": "patch_rig", "op": "reparent_bone", "target": target, "parent": "root", "code": "HIERARCHY_CYCLE_OR_ORPHAN"}
+
+    if raw_code == "PIVOT_SOCKET_DETACH" or "pivot_socket" in raw_code.lower():
+        anchor = [0.0, 0.0, 0.0]
+        if isinstance(expected, dict) and isinstance(expected.get("parent_socket"), (list, tuple)):
+            anchor = [float(x) for x in expected["parent_socket"][:3]]
+        return {"action": "patch_rig", "op": "snap_pivot_to_socket", "target": target, "pivot": anchor, "code": "PIVOT_SOCKET_DETACH"}
+
+    if raw_code == "COMPOUND_KINEMATIC_CLIP" or "kinematic_clip" in raw_code.lower():
+        return {"action": "compile_animation", "op": "clamp_keyframe_rotations", "target": target, "bounds_deg": [-45.0, 45.0], "code": "COMPOUND_KINEMATIC_CLIP"}
+
+    if raw_code == "MOLANG_QUERY_OR_LINK_BROKEN" or "molang" in raw_code.lower():
+        return {"action": "compile_entity", "op": "repair_molang_and_links", "target": target, "default_expr": "0.0", "code": "MOLANG_QUERY_OR_LINK_BROKEN"}
 
     code = map_spatial_fault_code(raw_code, msg)
 

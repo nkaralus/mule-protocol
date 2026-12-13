@@ -768,6 +768,11 @@ def smelt_all(
         replay_res = replay_crucible(conn) if replay else {"verified": 0, "discarded": 0}
     finally:
         conn.close()
+    try:
+        from mule_protocol.branch_policy import compile_branch_policy
+        compile_branch_policy(db_path=db_path)
+    except Exception:
+        pass
     summary = refinery_summary(db_path=db_path)
     return {
         "ok": True,

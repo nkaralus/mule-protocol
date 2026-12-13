@@ -153,6 +153,45 @@ def _verify_mutation_gate(model: Dict[str, Any], expected_code: str) -> Tuple[bo
                 if c.get("mirror") is True:
                     return True, f"mirror=true UV distortion on {b.get('name')}"
         return False, "no mirror/inflate trap"
+    if expected_code == "HIERARCHY_CYCLE_OR_ORPHAN":
+        geos = model.get("minecraft:geometry") or []
+        bones = geos[0].get("bones", []) if geos else []
+        names = {str(b.get("name") or "") for b in bones}
+        for b in bones:
+            par = b.get("parent")
+            if par and (par not in names or par == b.get("name")):
+                return True, f"cyclic or orphan parent {par!r} on {b.get('name')}"
+        return False, "no hierarchy cycle/orphan"
+    if expected_code == "PIVOT_SOCKET_DETACH":
+        geos = model.get("minecraft:geometry") or []
+        bones = geos[0].get("bones", []) if geos else []
+        by_name = {str(b.get("name") or ""): b for b in bones}
+        for b in bones:
+            par = by_name.get(str(b.get("parent") or ""))
+            piv = b.get("pivot")
+            if par and isinstance(piv, list) and len(piv) == 3 and (par.get("cubes") or []):
+                pc = par["cubes"][0]
+                po, ps = pc.get("origin", [0, 0, 0]), pc.get("size", [0, 0, 0])
+                dist = max(0.0, *(max(float(po[k]) - float(piv[k]), float(piv[k]) - (float(po[k]) + float(ps[k]))) for k in range(3)))
+                if dist > 4.0:
+                    return True, f"pivot {piv} detached by {dist:.2f} px from parent {par.get('name')}"
+        return False, "no detached pivot"
+    if expected_code == "COMPOUND_KINEMATIC_CLIP":
+        anims = model.get("animations") or {}
+        for aname, adoc in anims.items():
+            for bname, bdata in (adoc.get("bones") or {}).items():
+                for ts, rot in (bdata.get("rotation") or {}).items():
+                    if isinstance(rot, list) and any(abs(float(v)) >= 90.0 for v in rot):
+                        return True, f"keyframe rotation {rot} on {bname} clips at {ts}s"
+        return False, "no compound kinematic clip"
+    if expected_code == "MOLANG_QUERY_OR_LINK_BROKEN":
+        anims = model.get("animations") or {}
+        for aname, adoc in anims.items():
+            for bname, bdata in (adoc.get("bones") or {}).items():
+                for ts, rot in (bdata.get("rotation") or {}).items():
+                    if isinstance(rot, list) and any(isinstance(v, str) and v.count("(") != v.count(")") for v in rot):
+                        return True, f"malformed Molang expression in {aname}/{bname}"
+        return False, "no broken Molang"
     return False, "unknown expected_code"
 
 
@@ -250,6 +289,27 @@ def generate_mutations_for_geo(
     # 7. PBR_MISSING_COLOR & MERS_CHANNEL_OUT_OF_RANGE
     candidates.append(("PBR_MISSING_COLOR", "missing_color_png", {"format_version": "1.21.30", "minecraft:texture_set": {"metalness_emissive_roughness": "tex_mers"}}))
     candidates.append(("MERS_CHANNEL_OUT_OF_RANGE", "mers_oob", {"format_version": "1.21.30", "minecraft:texture_set": {"color": "tex", "metalness_emissive_roughness": "tex_mers"}, "_mers_meta": {"out_of_range": True}}))
+
+    # 8. Battery E: HIERARCHY_CYCLE_OR_ORPHAN, PIVOT_SOCKET_DETACH, COMPOUND_KINEMATIC_CLIP, MOLANG_QUERY_OR_LINK_BROKEN
+    if len(cube_bones) >= 2:
+        b1_idx, b1 = cube_bones[1]
+        m_cyc = copy.deepcopy(model)
+        m_cyc["minecraft:geometry"][0]["bones"][b1_idx]["parent"] = "nonexistent_parent_bone"
+        candidates.append(("HIERARCHY_CYCLE_OR_ORPHAN", "orphan_parent", m_cyc))
+
+        m_piv = copy.deepcopy(model)
+        m_piv["minecraft:geometry"][0]["bones"][b1_idx]["pivot"] = [0.0, 99.0, 0.0]
+        candidates.append(("PIVOT_SOCKET_DETACH", "detached_pivot", m_piv))
+
+    bname0 = str(bones[0].get("name") or "body") if bones else "body"
+    candidates.append(("COMPOUND_KINEMATIC_CLIP", "extreme_keyframe", {
+        "format_version": "1.8.0",
+        "animations": {"animation.mob.walk": {"bones": {bname0: {"rotation": {"0.0": [135.0, 0.0, 0.0]}}}}},
+    }))
+    candidates.append(("MOLANG_QUERY_OR_LINK_BROKEN", "unbalanced_molang", {
+        "format_version": "1.8.0",
+        "animations": {"animation.mob.walk": {"bones": {bname0: {"rotation": {"0.0": ["math.sin(q.anim_time * 360", 0.0, 0.0]}}}}},
+    }))
 
     accepted: List[Dict[str, Any]] = []
     clean_som_path = ""
