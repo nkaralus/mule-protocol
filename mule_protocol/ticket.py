@@ -291,3 +291,104 @@ def query_unfixed_issue_hunter_tickets(db_path: Path = RAG2_DB_PATH, limit: int 
         return out
     finally:
         conn.close()
+
+
+def synthesize_patch_from_ticket(ticket: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Deterministically compute an exact JSON/geometry patch from ShopTicket.locus deltas (0 LLM tokens)."""
+    if not isinstance(ticket, dict):
+        return None
+    rem = ticket.get("remediation") or {}
+    if isinstance(rem.get("computed_valid_patch"), dict) and rem["computed_valid_patch"]:
+        return dict(rem["computed_valid_patch"])
+
+    fault = ticket.get("fault") or {}
+    locus = ticket.get("locus") or {}
+    raw_code = str(fault.get("code") or "")
+    msg = str(fault.get("message") or "")
+    code = map_spatial_fault_code(raw_code, msg)
+    target = str(locus.get("entity_or_bone") or "")
+    measured = locus.get("measured")
+    expected = locus.get("expected_bound")
+
+    if code == "AABB_INTERSECTION":
+        overlap = 0.25
+        axis = "x"
+        if isinstance(measured, dict):
+            if "overlap" in measured:
+                overlap = abs(float(measured["overlap"]))
+            elif "penetration" in measured:
+                overlap = abs(float(measured["penetration"]))
+            axis = str(measured.get("axis") or "x")
+        shift = round(overlap + 0.05, 4)
+        idx = {"x": 0, "y": 1, "z": 2}.get(axis.lower(), 0)
+        delta = [0.0, 0.0, 0.0]
+        delta[idx] = shift
+        return {
+            "action": "patch_rig",
+            "op": "translate",
+            "target": target,
+            "code": code,
+            "delta": delta,
+            "separation_units": shift,
+        }
+
+    if code == "COPLANAR_Z_FIGHT":
+        axis = "x"
+        delta_px = 0.002
+        if isinstance(measured, dict):
+            axis = str(measured.get("axis") or "x")
+            raw_d = abs(float(measured.get("delta_px") or 0.0))
+            delta_px = max(0.002, round(0.002 - raw_d + 0.002, 4))
+        idx = {"x": 0, "y": 1, "z": 2}.get(axis.lower(), 0)
+        delta = [0.0, 0.0, 0.0]
+        delta[idx] = delta_px
+        return {
+            "action": "patch_rig",
+            "op": "translate",
+            "target": target,
+            "code": code,
+            "delta": delta,
+            "min_separation_px": 0.002,
+        }
+
+    if code == "VIEWPORT_BOUNDS_CLIP":
+        tex_w, tex_h = 64, 64
+        uv = [0, 0]
+        size = [8, 8]
+        if isinstance(expected, dict):
+            tex_w = int(expected.get("texture_width") or expected.get("tex_w") or 64)
+            tex_h = int(expected.get("texture_height") or expected.get("tex_h") or 64)
+        if isinstance(measured, dict):
+            if isinstance(measured.get("uv"), (list, tuple)) and len(measured["uv"]) >= 2:
+                uv = [int(measured["uv"][0]), int(measured["uv"][1])]
+            if isinstance(measured.get("size"), (list, tuple)) and len(measured["size"]) >= 2:
+                size = [int(measured["size"][0]), int(measured["size"][1])]
+        clamped_uv = [
+            max(0, min(uv[0], max(0, tex_w - size[0]))),
+            max(0, min(uv[1], max(0, tex_h - size[1]))),
+        ]
+        return {
+            "action": "patch_rig",
+            "op": "clamp_uv_bounds",
+            "target": target,
+            "code": code,
+            "uv": clamped_uv,
+            "bounds": [tex_w, tex_h],
+        }
+
+    if code == "DETACHED_HIERARCHY":
+        parent_anchor = [0.0, 0.0, 0.0]
+        if isinstance(expected, dict) and isinstance(expected.get("parent_support"), (list, tuple)):
+            parent_anchor = [float(x) for x in expected["parent_support"][:3]]
+        elif isinstance(measured, dict) and isinstance(measured.get("parent_origin"), (list, tuple)):
+            parent_anchor = [float(x) for x in measured["parent_origin"][:3]]
+        return {
+            "action": "patch_rig",
+            "op": "snap_to_parent",
+            "target": target,
+            "code": code,
+            "origin": parent_anchor,
+            "min_overlap_px": 0.5,
+        }
+
+    return None

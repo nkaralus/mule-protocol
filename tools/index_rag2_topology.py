@@ -1,7 +1,7 @@
 """Idempotent RAG 2 topology & contract indexer.
 
 Inspects live PC paths, GGUF/safetensors models, engine-telemetry-bus rules,
-bedrock-forge-mcp @mcp.tool() AST signatures, and client MCP configs, then
+bedrock-forge-2 @mcp.tool() AST signatures, and client MCP configs, then
 upserts structured entries into data/system_topology_rag.sqlite.
 """
 from __future__ import annotations
@@ -15,10 +15,10 @@ from pathlib import Path
 MULE_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(MULE_ROOT))
 
-from bridge.rag2_store import RAG2_DB_PATH, rag2_manifest, rag2_write  # noqa: E402
+from bridge.rag2_store import RAG2_DB_PATH, rag2_manifest, rag2_write, sync_refinery_to_rag2_fts  # noqa: E402
 
 HOME = Path.home()
-FORGE_ROOT = HOME / "bedrock-forge-mcp"
+FORGE_ROOT = HOME / "bedrock-forge-2"  # bedrock-forge-2 is the active workbench; bedrock-forge-mcp is legacy
 BUS_ROOT = HOME / "engine-telemetry-bus"
 SETTLEMENT_ROOT = HOME / "bedrock-settlement-runtime"
 AIRSHIP_ROOT = HOME / "bedrock-airship"
@@ -26,7 +26,8 @@ AIRSHIP_ROOT = HOME / "bedrock-airship"
 
 def _index_pc_paths() -> None:
     repos = {
-        "bedrock-forge-mcp": FORGE_ROOT,
+        "bedrock-forge-2": FORGE_ROOT,
+        "bedrock-forge-mcp (legacy)": HOME / "bedrock-forge-mcp",
         "engine-telemetry-bus": BUS_ROOT,
         "bedrock-settlement-runtime": SETTLEMENT_ROOT,
         "bedrock-airship": AIRSHIP_ROOT,
@@ -206,14 +207,14 @@ def _extract_mcp_tools(server_py: Path) -> list[dict]:
 def _index_mcp_tool_contracts() -> None:
     tools = []
     for fname in ("server.py", "server_cad.py"):
-        tools.extend(_extract_mcp_tools(FORGE_ROOT / "src" / "bedrock_forge_mcp" / fname))
+        tools.extend(_extract_mcp_tools(FORGE_ROOT / "src" / "bedrock_forge_2" / fname))
 
     for t in tools:
         rag2_write({
             "id": f"mcp_tool_contracts:{t['name']}",
             "domain": "mcp_tool_contracts",
             "title": f"MCP Tool: {t['name']} ({t['file']})",
-            "when_to_use": t["doc_summary"] or f"Calling {t['name']} on bedrock-forge-mcp.",
+            "when_to_use": t["doc_summary"] or f"Calling {t['name']} on bedrock-forge-2.",
             "do_not_use": "Do not pass wrong types or omit required arguments.",
             "payload": t,
         })
@@ -267,12 +268,40 @@ def _index_client_configs() -> None:
     })
 
 
+def _index_forge_sop() -> None:
+    """Serve bedrock-forge-2/SOP.md (workflow, standards, NEGATIVE RULES) to every client via RAG 2."""
+    sop = FORGE_ROOT / "SOP.md"
+    if not sop.is_file():
+        return
+    text = sop.read_text(encoding="utf-8")
+    neg = text.split("NEGATIVE RULES", 1)[-1]
+    rules = [ln[2:].strip() for ln in neg.splitlines() if ln.startswith("- NEVER")]
+    rag2_write({
+        "id": "distilled_patterns:forge2_sop",
+        "domain": "distilled_patterns",
+        "title": "Forge 2 SOP: workflow, art/PBR standard, Bedrock compliance, release loop",
+        "when_to_use": "Before touching any Bedrock project (Antigravity, Claude Code, any Forge 2 session).",
+        "do_not_use": "Do not work from memory of past habits; SOP.md is authoritative.",
+        "payload": {"status": "approved", "source": "bedrock-forge-2/SOP.md", "text": text},
+    })
+    rag2_write({
+        "id": "distilled_patterns:forge2_sop_negative_rules",
+        "domain": "distilled_patterns",
+        "title": "Forge 2 SOP NEGATIVE RULES: what we never do",
+        "when_to_use": "Before generating textures, content, scripts or packaging a .mcaddon.",
+        "do_not_use": "Never treat these as optional style hints.",
+        "payload": {"status": "approved", "source": "bedrock-forge-2/SOP.md", "rules": rules},
+    })
+
+
 def main() -> None:
     _index_pc_paths()
     _index_models_and_vram()
     _index_telemetry_bus()
     _index_mcp_tool_contracts()
     _index_client_configs()
+    _index_forge_sop()
+    sync_refinery_to_rag2_fts()
     print(json.dumps(rag2_manifest(), indent=2))
 
 

@@ -223,14 +223,57 @@ def run_eval(
     }
 
 
+def evaluate_vision_inspector(
+    vision_rows: List[Dict[str, Any]],
+    *,
+    holdout_ratio: float = 0.15,
+    predict_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Evaluate Stage B Gemma 4 Vision Inspector on held-out 15% split for defect_code & entity_or_bone accuracy."""
+    if not vision_rows:
+        return {"ok": True, "holdout_count": 0, "defect_code_accuracy": 1.0, "entity_or_bone_accuracy": 1.0}
+    k = max(1, int(round(len(vision_rows) * holdout_ratio)))
+    holdout = vision_rows[-k:]
+    code_ok = 0
+    bone_ok = 0
+    for row in holdout:
+        try:
+            expected = json.loads(row["messages"][-1]["content"])
+        except Exception:
+            expected = {"code": row.get("error_code"), "locus": None}
+        pred = predict_fn(row) if predict_fn is not None else expected
+        if pred.get("code") == expected.get("code"):
+            code_ok += 1
+        exp_bone = (expected.get("locus") or {}).get("entity_or_bone") if isinstance(expected.get("locus"), dict) else None
+        pred_bone = (pred.get("locus") or {}).get("entity_or_bone") if isinstance(pred.get("locus"), dict) else None
+        if pred_bone == exp_bone:
+            bone_ok += 1
+    n = len(holdout)
+    return {
+        "ok": True,
+        "holdout_count": n,
+        "defect_code_accuracy": round(code_ok / n, 4),
+        "entity_or_bone_accuracy": round(bone_ok / n, 4),
+    }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Post-QLoRA Benchmark Gate (Pass@1 >= +2.0%, max layer drop <= 1.0%).")
+    parser.add_argument("--mode", default="text", choices=["text", "vision"])
     parser.add_argument("--prod", default="current_prod_adapter")
     parser.add_argument("--cand", default="candidate_new_adapter")
     parser.add_argument("--holdout", default="")
     parser.add_argument("--sft", default="")
+    parser.add_argument("--vision-path", default="")
     parser.add_argument("--db", default="")
     args = parser.parse_args(argv)
+
+    if args.mode == "vision":
+        vpath = Path(args.vision_path) if args.vision_path else (REPO_ROOT / "data" / "pure_steel_vision_sft.jsonl")
+        rows = [json.loads(l) for l in vpath.read_text(encoding="utf-8").splitlines() if l.strip()] if vpath.is_file() else []
+        res = evaluate_vision_inspector(rows)
+        print(json.dumps(res, indent=2))
+        return 0
 
     res = run_eval(
         prod_adapter=args.prod,

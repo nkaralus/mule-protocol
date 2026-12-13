@@ -339,6 +339,105 @@ def rag2_manifest(db_path: Path = RAG2_DB_PATH) -> dict:
     }
 
 
+def sync_refinery_to_rag2_fts(db_path: Path = RAG2_DB_PATH, *, min_cluster_failures: int = 3) -> dict:
+    """Sync pure_steel recipes and >=3-failure branch_telemetry clusters into main RAG 2 FTS5, and resolve matching review_staging items."""
+    conn = ensure_rag2_db(db_path)
+    synced_pure = 0
+    synced_clusters = 0
+    resolved_staging = 0
+    try:
+        pure_rows = conn.execute(
+            "SELECT id, tool_name, error_code, title, root_cause_rule, sop_rule, gate, fix_formula, golden_example_json FROM pure_steel"
+        ).fetchall()
+        pure_by_key = {}
+        for pid, tool, ecode, title, rule, sop_rule, gate, fix_f, golden in pure_rows:
+            pure_by_key[(tool, ecode)] = pid
+            rag2_write(
+                {
+                    "id": pid,
+                    "domain": "distilled_patterns",
+                    "title": title,
+                    "when_to_use": f"Before calling {tool}: apply Pure Steel guard.",
+                    "do_not_use": sop_rule or rule,
+                    "payload": {
+                        "status": "approved",
+                        "tier": "pure_steel",
+                        "tool_name": tool,
+                        "error_code": ecode,
+                        "gate": gate,
+                        "fix_formula": fix_f,
+                        "golden_example": golden,
+                    },
+                },
+                db_path=db_path,
+            )
+            synced_pure += 1
+
+        clusters = conn.execute(
+            """SELECT tool_branch, error_code, COUNT(*) as cnt
+               FROM branch_telemetry
+               WHERE error_code != '' AND pass_at_1 < 1.0
+               GROUP BY tool_branch, error_code
+               HAVING cnt >= ?""",
+            (int(min_cluster_failures),),
+        ).fetchall()
+        for branch, ecode, cnt in clusters:
+            cid = f"branch_trap:{branch}:{ecode}"
+            rag2_write(
+                {
+                    "id": cid,
+                    "domain": "distilled_patterns",
+                    "title": f"Branch Trap ({cnt}x): {branch} -> {ecode}",
+                    "when_to_use": f"When calling {branch}; tighten schema clamps before execution.",
+                    "do_not_use": f"Avoid {ecode} on {branch} ({cnt} recorded failures).",
+                    "payload": {
+                        "status": "approved",
+                        "tier": "branch_cluster",
+                        "tool_branch": branch,
+                        "error_code": ecode,
+                        "failures": int(cnt),
+                    },
+                },
+                db_path=db_path,
+            )
+            synced_clusters += 1
+
+        # Auto-link / resolve matching legacy review_staging items
+        if pure_rows:
+            staging = conn.execute(
+                "SELECT id, title, do_not_use, payload_json FROM rag2_entries WHERE domain = 'review_staging'"
+            ).fetchall()
+            for sid, stitle, sdo, spayload in staging:
+                try:
+                    pdoc = json.loads(spayload) if spayload else {}
+                except Exception:
+                    pdoc = {}
+                if pdoc.get("status") == "resolved_by_pure_steel":
+                    continue
+                scode = str(pdoc.get("code") or "")
+                matched_pid = next(
+                    (pid for (t, c), pid in pure_by_key.items() if (scode and scode == c) or (t and t in stitle)),
+                    None,
+                )
+                if matched_pid:
+                    pdoc["status"] = "resolved_by_pure_steel"
+                    pdoc["resolved_by"] = matched_pid
+                    conn.execute(
+                        "UPDATE rag2_entries SET payload_json = ? WHERE id = ?",
+                        (json.dumps(pdoc, ensure_ascii=False), sid),
+                    )
+                    resolved_staging += 1
+            conn.commit()
+    finally:
+        conn.close()
+    return {
+        "ok": True,
+        "synced_pure_steel": synced_pure,
+        "synced_branch_clusters": synced_clusters,
+        "resolved_review_staging": resolved_staging,
+    }
+
+
 def rag2_review_approve(entry_id: str, db_path: Path = RAG2_DB_PATH) -> dict:
     entry_id = (entry_id or "").strip()
     if not entry_id:
