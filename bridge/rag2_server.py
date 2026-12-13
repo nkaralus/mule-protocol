@@ -15,6 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from bridge.rag2_store import rag2_manifest, rag2_review_approve, rag2_review_reject, rag2_search, rag2_write  # noqa: E402
+from mule_protocol.branch_report import branch_scorecard  # noqa: E402
 from mule_protocol.export_bench import export_all as export_bench_datasets  # noqa: E402
 from mule_protocol.ticket import query_unfixed_issue_hunter_tickets  # noqa: E402
 from mule_protocol.smelt import (  # noqa: E402
@@ -241,6 +242,8 @@ class Rag2Handler(BaseHTTPRequestHandler):
             res = query_refinery(q, limit=lim)
             res["issue_hunter_tickets"] = query_unfixed_issue_hunter_tickets(limit=lim)
             self._json(200, res)
+        elif parsed.path == "/api/refinery/branches":
+            self._json(200, branch_scorecard())
         else:
             self._json(404, {"error": "not found"})
 

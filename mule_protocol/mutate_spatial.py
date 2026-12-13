@@ -134,6 +134,8 @@ def generate_mutations_for_geo(
     *,
     target_file: str = "model.geo.json",
     spatial_multipliers: Optional[Dict[str, float]] = None,
+    render_som: bool = False,
+    som_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Generate and gate-proof 4x-5x counterfactual DPO pairs for a single golden .geo.json."""
     geos = model.get("minecraft:geometry") or []
@@ -200,6 +202,19 @@ def generate_mutations_for_geo(
             candidates.append(("DETACHED_HIERARCHY", f"detach_{off}", m))
 
     accepted: List[Dict[str, Any]] = []
+    clean_som_path = ""
+    if render_som:
+        try:
+            from bedrock_forge_2 import render as bf2_render
+            sdir = som_dir or (REPO_ROOT / "data" / "som")
+            sdir.mkdir(parents=True, exist_ok=True)
+            stem = Path(target_file).stem.replace(".geo", "")
+            cpath = sdir / f"{stem}_clean.png"
+            bf2_render.render_sheet(model, cpath)
+            clean_som_path = str(cpath)
+        except Exception:
+            clean_som_path = ""
+
     for code, tag, mutated in candidates:
         ok_fail, detail = _verify_mutation_gate(mutated, code)
         if not ok_fail:
@@ -215,6 +230,16 @@ def generate_mutations_for_geo(
             measured={"mutation": tag, "detail": detail},
             expected_bound="valid Bedrock geometry",
         )
+        mut_som_path = ""
+        if render_som and clean_som_path:
+            try:
+                from bedrock_forge_2 import render as bf2_render
+                sdir = som_dir or (REPO_ROOT / "data" / "som")
+                mpath = sdir / f"mut-{tkt.ticket_id}_mutated.png"
+                bf2_render.render_sheet(mutated, mpath)
+                mut_som_path = str(mpath)
+            except Exception:
+                mut_som_path = ""
         prompt = build_messages(
             f"Fix {code} in {target_file}: {detail}"[:480],
             frame_id="0x2001",
@@ -226,7 +251,7 @@ def generate_mutations_for_geo(
             fold_system=True,
         )[0]["content"]
         w = round(0.85 * float(mults.get(code, 1.0)), 4)
-        accepted.append({
+        rec: Dict[str, Any] = {
             "id": f"mut-{tkt.ticket_id}",
             "prompt": prompt,
             "chosen": golden_str,
@@ -237,7 +262,12 @@ def generate_mutations_for_geo(
             "source": "counterfactual_mutator",
             "curriculum_weight": w,
             "dpo_beta": DPO_BETA_GATES,
-        })
+            "shop_ticket": tkt.to_dict(),
+        }
+        if clean_som_path and mut_som_path:
+            rec["clean_som_image"] = clean_som_path
+            rec["mutated_som_image"] = mut_som_path
+        accepted.append(rec)
     return accepted
 
 
@@ -246,6 +276,8 @@ def mutate_bedrock_corpus(
     db_path: Path = RAG2_DB_PATH,
     projects_root: Optional[Path] = None,
     out_path: Optional[Path] = None,
+    render_som: bool = False,
+    som_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Discover golden Bedrock .geo.json models, generate counterfactual mutations, and append to pure_steel_dpo_gates.jsonl."""
     mults = latest_spatial_multipliers(db_path)
@@ -275,7 +307,15 @@ def mutate_bedrock_corpus(
 
     all_pairs: List[Dict[str, Any]] = []
     for name, model in models:
-        all_pairs.extend(generate_mutations_for_geo(model, target_file=name, spatial_multipliers=mults))
+        all_pairs.extend(
+            generate_mutations_for_geo(
+                model,
+                target_file=name,
+                spatial_multipliers=mults,
+                render_som=render_som,
+                som_dir=som_dir,
+            )
+        )
 
     dpo_path = out_path or (REPO_ROOT / "data" / "pure_steel_dpo_gates.jsonl")
     dpo_path.parent.mkdir(parents=True, exist_ok=True)
@@ -308,12 +348,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--db", default="")
     parser.add_argument("--projects-root", default="")
     parser.add_argument("--out", default="")
+    parser.add_argument("--render-som", action="store_true", help="Render 2x2 SoM PNGs for clean & mutated rigs.")
     args = parser.parse_args(argv)
 
     res = mutate_bedrock_corpus(
         db_path=Path(args.db) if args.db else RAG2_DB_PATH,
         projects_root=Path(args.projects_root) if args.projects_root else None,
         out_path=Path(args.out) if args.out else None,
+        render_som=args.render_som,
     )
     print(json.dumps(res, indent=2))
     return 0

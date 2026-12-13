@@ -135,6 +135,23 @@ def ensure_rag2_db(db_path: Path = RAG2_DB_PATH) -> sqlite3.Connection:
             detached_hierarchy_miss_rate REAL NOT NULL DEFAULT 0.0
         )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS branch_telemetry (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            session_id TEXT NOT NULL DEFAULT '',
+            tool_branch TEXT NOT NULL,
+            ai_family TEXT NOT NULL DEFAULT '',
+            model_tier TEXT NOT NULL DEFAULT 'frontier',
+            rung INTEGER NOT NULL DEFAULT 0,
+            pass_at_1 REAL NOT NULL DEFAULT 1.0,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            latency_ms REAL NOT NULL DEFAULT 0.0,
+            error_code TEXT NOT NULL DEFAULT ''
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_branch_tier ON branch_telemetry(tool_branch, model_tier)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_branch_err ON branch_telemetry(tool_branch, error_code)")
     # Schema migrations for existing DBs
     _ensure_columns(conn, "scrapyard", {
         "engine": "TEXT NOT NULL DEFAULT 'bedrock-forge-2'",

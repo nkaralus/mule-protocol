@@ -15,6 +15,7 @@
 #>
 param(
     [switch]$TrainQLoRA,
+    [switch]$EnableGrpo,
     [ValidateSet("qwen2.5-coder", "gemma4")]
     [string]$Model = "qwen2.5-coder",
     [switch]$IncludeThought,
@@ -88,6 +89,40 @@ if Path('data/pure_steel_dpo_gates.jsonl').stat().st_size > 0:
 "@
         & $PyExe -c $trainCode
         if ($LASTEXITCODE -ne 0) { throw "3-Phase QLoRA training failed ($LASTEXITCODE)" }
+
+        if ($EnableGrpo) {
+            Write-Host "[Smelt Mode] Launching Phase 4 Unsloth GRPO (num_generations=4, verifiable MuleValidator+model_validate reward)..." -ForegroundColor Yellow
+            $grpoCode = @"
+from unsloth import FastLanguageModel
+from trl import GRPOConfig, GRPOTrainer
+from datasets import load_dataset
+from pathlib import Path
+from difflib import SequenceMatcher
+from mule.validator import MuleValidator
+
+mv = MuleValidator()
+def verifiable_reward(completions, **kwargs):
+    rewards = []
+    refs = kwargs.get('chosen', [])
+    for idx, comp in enumerate(completions):
+        ok, _, _ = mv.validate_raw(comp.strip())
+        r = 1.0 if ok else -1.0
+        if ok and idx < len(refs):
+            sim = SequenceMatcher(None, comp.strip(), str(refs[idx])).ratio()
+            if sim >= 0.7:
+                r += 0.25
+        rewards.append(r)
+    return rewards
+
+model, tokenizer = FastLanguageModel.from_pretrained(model_name='data/qlora_out', max_seq_length=2048, load_in_4bit=True)
+ds_grpo = load_dataset('json', data_files='data/pure_steel_sft.jsonl', split='train')
+GRPOTrainer(model=model, processing_class=tokenizer, reward_funcs=[verifiable_reward], train_dataset=ds_grpo, args=GRPOConfig(
+    num_generations=4, max_completion_length=512, per_device_train_batch_size=1, gradient_accumulation_steps=8,
+    optim='paged_adamw_8bit', num_train_epochs=1, learning_rate=1e-5, output_dir='data/qlora_out')).train()
+"@
+            & $PyExe -c $grpoCode
+            if ($LASTEXITCODE -ne 0) { throw "Phase 4 GRPO failed ($LASTEXITCODE)" }
+        }
 
         Write-Host "[Smelt Mode] Running Post-QLoRA Benchmark Gate (eval_adapter)..." -ForegroundColor Cyan
         & $PyExe -m mule_protocol.eval_adapter --prod current_prod_adapter --cand data/qlora_out

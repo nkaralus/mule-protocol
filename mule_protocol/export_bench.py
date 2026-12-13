@@ -199,9 +199,56 @@ def export_all(
         lines = [json.dumps(x, ensure_ascii=False) for x in items]
         p.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8", newline="\n")
 
+    # Export 2x2 SoM Visual Defect Dataset for Gemma 4 (pure_steel_vision_sft.jsonl)
+    vision_path = odir / "pure_steel_vision_sft.jsonl"
+    vision_records: List[Dict[str, Any]] = []
+    if dpo_gate_path.is_file():
+        seen_clean = set()
+        for ln in dpo_gate_path.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                rec = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            c_img = rec.get("clean_som_image")
+            m_img = rec.get("mutated_som_image")
+            if not (c_img and m_img):
+                continue
+            tkt = rec.get("shop_ticket") or {}
+            locus = tkt.get("locus") or {}
+            msgs_rej = build_messages(
+                f"Inspect 2x2 SoM view for {rec.get('error_code', 'L3_VISUAL')} defect",
+                frame_id="0x2002", subnet="10.2.2.0/24", op="visual_gate_check",
+                target="%VisualGate", ref="10.2.2.3", few_shot=False, fold_system=True, spec=spec,
+            )
+            vision_records.append({
+                "id": f"vis-rej-{rec.get('id')}",
+                "image": m_img,
+                "error_code": rec.get("error_code"),
+                "messages": msgs_rej + [{"role": "assistant", "content": json.dumps({
+                    "verdict": "REJECT",
+                    "code": rec.get("error_code"),
+                    "locus": locus,
+                }, ensure_ascii=False)}],
+            })
+            if c_img not in seen_clean:
+                seen_clean.add(c_img)
+                vision_records.append({
+                    "id": f"vis-ok-{rec.get('id')}",
+                    "image": c_img,
+                    "error_code": None,
+                    "messages": msgs_rej + [{"role": "assistant", "content": json.dumps({
+                        "verdict": "APPROVE",
+                        "code": None,
+                        "locus": None,
+                    }, ensure_ascii=False)}],
+                })
+
     _write_jsonl(sft_path, sft_records)
     _write_jsonl(dpo_syn_path, syntax_records)
     _write_jsonl(dpo_gate_path, gate_records)
+    _write_jsonl(vision_path, vision_records)
     dpo_cfg_path.write_text(
         json.dumps(
             {
@@ -221,10 +268,12 @@ def export_all(
         "sft_path": str(sft_path),
         "dpo_syntax_path": str(dpo_syn_path),
         "dpo_gates_path": str(dpo_gate_path),
+        "vision_sft_path": str(vision_path),
         "dpo_config_path": str(dpo_cfg_path),
         "sft_count": len(sft_records),
         "dpo_syntax_count": len(syntax_records),
         "dpo_gates_count": len(gate_records),
+        "vision_sft_count": len(vision_records),
     }
 
 

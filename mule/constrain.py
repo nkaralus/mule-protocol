@@ -20,7 +20,7 @@ from typing import Any, Dict, Optional
 from . import load_spec
 from .validator import _DEFAULT_MAX_ITEMS, _DEFAULT_MAX_STR
 
-__all__ = ["to_json_schema", "to_gbnf", "regex_to_gbnf"]
+__all__ = ["to_json_schema", "to_gbnf", "regex_to_gbnf", "compile_clamps_from_ticket"]
 
 _DQ = r'"\""'
 _PRINTABLE = r"[\x20\x21\x23-\x5b\x5d-\x7e]"  # printable ASCII minus " and \
@@ -50,9 +50,61 @@ def _rule_to_schema(rules: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def to_json_schema(spec: Optional[Dict[str, Any]] = None, extensions: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def compile_clamps_from_ticket(ticket_context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Derive dynamic enum/numeric clamps from ShopTicket.locus.expected_bound and schema_clamps."""
+    if not isinstance(ticket_context, dict):
+        return {}
+    clamps = copy.deepcopy(ticket_context.get("schema_clamps") or {})
+    locus = ticket_context.get("locus") or {}
+    bound = locus.get("expected_bound")
+    if isinstance(bound, dict):
+        if "enums" in bound and isinstance(bound["enums"], dict):
+            clamps.setdefault("enums", {}).update(bound["enums"])
+        if "ranges" in bound and isinstance(bound["ranges"], dict):
+            clamps.setdefault("ranges", {}).update(bound["ranges"])
+    bone = locus.get("entity_or_bone")
+    if isinstance(bone, str) and bone and "target" not in clamps.get("enums", {}):
+        if bone.startswith("%"):
+            clamps.setdefault("enums", {})["target"] = [bone]
+    return clamps
+
+
+def _apply_clamps(
+    slots: Dict[str, Any],
+    ticket_context: Optional[Dict[str, Any]] = None,
+    schema_clamps: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    merged = copy.deepcopy(slots)
+    clamps = compile_clamps_from_ticket(ticket_context)
+    if schema_clamps:
+        for k in ("enums", "ranges", "slots"):
+            if k in schema_clamps and isinstance(schema_clamps[k], dict):
+                clamps.setdefault(k, {}).update(schema_clamps[k])
+
+    for slot_name, rule in (clamps.get("slots") or {}).items():
+        if isinstance(rule, dict):
+            merged[slot_name] = copy.deepcopy(rule)
+
+    for slot_name, allowed in (clamps.get("enums") or {}).items():
+        if slot_name in merged and isinstance(allowed, list) and allowed:
+            merged[slot_name]["enum"] = [str(x) for x in allowed]
+
+    for slot_name, rng in (clamps.get("ranges") or {}).items():
+        if slot_name in merged and isinstance(rng, (list, tuple)) and len(rng) == 2:
+            merged[slot_name]["minimum"] = rng[0]
+            merged[slot_name]["maximum"] = rng[1]
+    return merged
+
+
+def to_json_schema(
+    spec: Optional[Dict[str, Any]] = None,
+    extensions: Optional[Dict[str, Any]] = None,
+    *,
+    ticket_context: Optional[Dict[str, Any]] = None,
+    schema_clamps: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     spec = spec or load_spec()
-    slots = _merge_slots(spec, extensions)
+    slots = _apply_clamps(_merge_slots(spec, extensions), ticket_context, schema_clamps)
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": spec.get("title", "MuleTaskBlock"),
@@ -130,7 +182,19 @@ def _value(name: str, rules: Dict[str, Any], out: Dict[str, str]) -> str:
             body = f"{_PRINTABLE}{{{rules.get('minLength', 0)},{rules.get('maxLength', _DEFAULT_MAX_STR)}}}"
         return f"{_DQ} {body} {_DQ}"
     if t == "integer":
+        mn = rules.get("minimum")
+        mx = rules.get("maximum")
+        if mn is not None and mx is not None:
+            digits = max(1, len(str(max(abs(int(mn)), abs(int(mx))))))
+            if int(mn) >= 0:
+                return f"[0-9]{{1,{digits}}}"
+            return f'"-"? [0-9]{{1,{digits}}}'
         return '"-"? [0-9]{1,18}'
+    if t == "number":
+        mn = rules.get("minimum")
+        if mn is not None and float(mn) >= 0:
+            return r'[0-9]{1,6} ("." [0-9]{1,4})?'
+        return r'"-"? [0-9]{1,6} ("." [0-9]{1,4})?'
     if t == "boolean":
         return '("true" | "false")'
     if t == "array":
@@ -144,9 +208,15 @@ def _value(name: str, rules: Dict[str, Any], out: Dict[str, str]) -> str:
     raise NotImplementedError(t)
 
 
-def to_gbnf(spec: Optional[Dict[str, Any]] = None, extensions: Optional[Dict[str, Any]] = None) -> str:
+def to_gbnf(
+    spec: Optional[Dict[str, Any]] = None,
+    extensions: Optional[Dict[str, Any]] = None,
+    *,
+    ticket_context: Optional[Dict[str, Any]] = None,
+    schema_clamps: Optional[Dict[str, Any]] = None,
+) -> str:
     spec = spec or load_spec()
-    slots = _merge_slots(spec, extensions)
+    slots = _apply_clamps(_merge_slots(spec, extensions), ticket_context, schema_clamps)
     rules_out: Dict[str, str] = {}
     keys = []
     for name, rules in slots.items():
