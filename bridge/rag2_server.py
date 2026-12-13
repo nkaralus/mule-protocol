@@ -16,6 +16,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from bridge.rag2_store import rag2_manifest, rag2_review_approve, rag2_review_reject, rag2_search, rag2_write  # noqa: E402
 from mule_protocol.export_bench import export_all as export_bench_datasets  # noqa: E402
+from mule_protocol.ticket import query_unfixed_issue_hunter_tickets  # noqa: E402
 from mule_protocol.smelt import (  # noqa: E402
     promote_bloom_to_pure_steel,
     query_refinery,
@@ -237,7 +238,9 @@ class Rag2Handler(BaseHTTPRequestHandler):
                 lim = int(qs.get("limit", ["5"])[0])
             except ValueError:
                 lim = 5
-            self._json(200, query_refinery(q, limit=lim))
+            res = query_refinery(q, limit=lim)
+            res["issue_hunter_tickets"] = query_unfixed_issue_hunter_tickets(limit=lim)
+            self._json(200, res)
         else:
             self._json(404, {"error": "not found"})
 

@@ -1,0 +1,272 @@
+"""Canonical mule.shop_ticket/v1 rejection gauge and Scrapyard emitter."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import sys
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from bridge.rag2_store import RAG2_DB_PATH, ensure_rag2_db  # noqa: E402
+
+SCHEMA_VERSION = "mule.shop_ticket/v1"
+VALID_LAYERS = ("L1_SYNTAX", "L2_GATE", "L3_VISUAL", "L4_RUNTIME_FIXTURE")
+
+
+@dataclass
+class StateAnchor:
+    engine: str = "bedrock-forge-2"
+    base_revision: int = 0
+    scene_sha256: str = ""
+    model_fingerprint: str = ""
+
+
+@dataclass
+class FaultInfo:
+    layer: str
+    gate: str
+    code: str
+    severity: str = "ERROR"
+    message: str = ""
+
+    def __post_init__(self) -> None:
+        if self.layer not in VALID_LAYERS:
+            raise ValueError(f"fault.layer must be one of {VALID_LAYERS}, got {self.layer!r}")
+
+
+@dataclass
+class LocusInfo:
+    target_file: str = ""
+    node_ip: str = ""
+    entity_or_bone: str = ""
+    measured: Any = None
+    expected_bound: Any = None
+
+
+@dataclass
+class RemediationInfo:
+    computed_valid_patch: Optional[Dict[str, Any]] = None
+    top_rag_recipes: List[Dict[str, Any]] = field(default_factory=list)
+    next_tool_hint: str = ""
+
+
+@dataclass
+class ShopTicket:
+    ticket_id: str
+    state_anchor: StateAnchor
+    fault: FaultInfo
+    locus: LocusInfo
+    remediation: RemediationInfo
+    schema: str = SCHEMA_VERSION
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), ensure_ascii=False)
+
+
+def _lookup_top_recipes(query: str, db_path: Path = RAG2_DB_PATH, limit: int = 3) -> List[Dict[str, Any]]:
+    try:
+        from mule_protocol.smelt import query_rag_recipes
+        return query_rag_recipes(query, db_path=db_path, limit=limit)
+    except Exception:
+        return []
+
+
+def make_ticket_id(layer: str, code: str, entity_or_bone: str, target_file: str, message: str) -> str:
+    raw = f"{layer}|{code}|{entity_or_bone}|{target_file}|{message[:160]}"
+    return "tkt-" + hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def build_shop_ticket(
+    *,
+    layer: str,
+    gate: str,
+    code: str,
+    message: str,
+    severity: str = "ERROR",
+    engine: str = "bedrock-forge-2",
+    base_revision: int = 0,
+    scene_sha256: str = "",
+    model_fingerprint: str = "",
+    target_file: str = "",
+    node_ip: str = "",
+    entity_or_bone: str = "",
+    measured: Any = None,
+    expected_bound: Any = None,
+    computed_valid_patch: Optional[Dict[str, Any]] = None,
+    top_rag_recipes: Optional[List[Dict[str, Any]]] = None,
+    next_tool_hint: str = "",
+    db_path: Path = RAG2_DB_PATH,
+) -> ShopTicket:
+    recipes = top_rag_recipes if top_rag_recipes is not None else _lookup_top_recipes(f"{gate} {code} {message}", db_path=db_path, limit=3)
+    tid = make_ticket_id(layer, code, entity_or_bone, target_file, message)
+    return ShopTicket(
+        ticket_id=tid,
+        state_anchor=StateAnchor(
+            engine=engine,
+            base_revision=int(base_revision or 0),
+            scene_sha256=str(scene_sha256 or ""),
+            model_fingerprint=str(model_fingerprint or ""),
+        ),
+        fault=FaultInfo(
+            layer=layer,
+            gate=gate,
+            code=code,
+            severity=severity,
+            message=message[:600],
+        ),
+        locus=LocusInfo(
+            target_file=target_file,
+            node_ip=node_ip,
+            entity_or_bone=entity_or_bone,
+            measured=measured,
+            expected_bound=expected_bound,
+        ),
+        remediation=RemediationInfo(
+            computed_valid_patch=computed_valid_patch,
+            top_rag_recipes=recipes[:3],
+            next_tool_hint=next_tool_hint,
+        ),
+    )
+
+
+def emit_shop_ticket(
+    *,
+    layer: str,
+    gate: str,
+    code: str,
+    message: str,
+    severity: str = "ERROR",
+    engine: str = "bedrock-forge-2",
+    base_revision: int = 0,
+    scene_sha256: str = "",
+    model_fingerprint: str = "",
+    target_file: str = "",
+    node_ip: str = "",
+    entity_or_bone: str = "",
+    measured: Any = None,
+    expected_bound: Any = None,
+    computed_valid_patch: Optional[Dict[str, Any]] = None,
+    next_tool_hint: str = "",
+    ai_family: str = "antigravity",
+    session_id: str = "shop_ticket",
+    repo_path: str = "",
+    tool_name: str = "",
+    scrapyard_dir: Optional[Path] = None,
+    db_path: Path = RAG2_DB_PATH,
+) -> ShopTicket:
+    """Build a ShopTicket, attach top-3 rag_recipes_fts matches, and emit a TRAP into scrapyard JSONL + SQLite."""
+    ticket = build_shop_ticket(
+        layer=layer,
+        gate=gate,
+        code=code,
+        message=message,
+        severity=severity,
+        engine=engine,
+        base_revision=base_revision,
+        scene_sha256=scene_sha256,
+        model_fingerprint=model_fingerprint,
+        target_file=target_file,
+        node_ip=node_ip,
+        entity_or_bone=entity_or_bone,
+        measured=measured,
+        expected_bound=expected_bound,
+        computed_valid_patch=computed_valid_patch,
+        next_tool_hint=next_tool_hint,
+        db_path=db_path,
+    )
+    now = datetime.now(timezone.utc)
+    tdict = ticket.to_dict()
+    group_key = f"{entity_or_bone}:{code}" if entity_or_bone else code
+    scrap_record = {
+        "timestamp": now.isoformat(),
+        "session_id": session_id,
+        "ai_family": ai_family,
+        "engine": engine,
+        "repo_path": repo_path or target_file,
+        "tool_name": tool_name or f"{gate}:{group_key}",
+        "full_args": tdict,
+        "base_revision": int(base_revision or 0),
+        "scene_sha256": str(scene_sha256 or ""),
+        "model_fingerprint": str(model_fingerprint or ""),
+        "error_code": code,
+        "error_detail": message[:600],
+        "diff_summary": f"locus={group_key}",
+        "outcome": "TRAP",
+        "shop_ticket": tdict,
+    }
+    sdir = Path(scrapyard_dir) if scrapyard_dir is not None else (Path.home() / ".bedrock-forge-2" / "trajectories")
+    try:
+        sdir.mkdir(parents=True, exist_ok=True)
+        spath = sdir / f"scrapyard_{now.strftime('%Y-%m-%d')}.jsonl"
+        with spath.open("a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(scrap_record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+    # Also write directly into RAG2 scrapyard table so smelt --replay and forge_guide see it immediately
+    try:
+        conn = ensure_rag2_db(db_path)
+        try:
+            rid = hashlib.sha256(f"{now.isoformat()}|{ticket.ticket_id}|{ai_family}".encode()).hexdigest()[:16]
+            conn.execute(
+                """INSERT OR IGNORE INTO scrapyard
+                   (id, timestamp, session_id, ai_family, engine, repo_path, tool_name,
+                    full_args_json, base_revision, scene_sha256, model_fingerprint,
+                    error_code, error_detail, diff_summary, outcome, status, slag_reason, source_file)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'TRAP', 'raw', '', 'shop_ticket')""",
+                (
+                    rid, now.isoformat(), session_id, ai_family, engine,
+                    repo_path or target_file, tool_name or f"{gate}:{group_key}",
+                    json.dumps(tdict, ensure_ascii=False), int(base_revision or 0),
+                    str(scene_sha256 or ""), str(model_fingerprint or ""),
+                    code, message[:600], f"locus={group_key}",
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+
+    return ticket
+
+
+def query_unfixed_issue_hunter_tickets(db_path: Path = RAG2_DB_PATH, limit: int = 5) -> List[Dict[str, Any]]:
+    """Return top unfixed ai_family='issue_hunter' ShopTickets for forge_guide session startup."""
+    conn = ensure_rag2_db(db_path)
+    try:
+        rows = conn.execute(
+            """SELECT id, timestamp, repo_path, tool_name, error_code, error_detail, full_args_json
+               FROM scrapyard
+               WHERE ai_family = 'issue_hunter' AND outcome = 'TRAP' AND status IN ('raw', 'bloomed')
+               ORDER BY timestamp DESC LIMIT ?""",
+            (max(1, min(int(limit), 20)),),
+        ).fetchall()
+        out = []
+        for rid, ts, repo, tool, ecode, edetail, args_json in rows:
+            try:
+                ticket = json.loads(args_json)
+            except json.JSONDecodeError:
+                ticket = {}
+            out.append({
+                "id": rid,
+                "timestamp": ts,
+                "repo_path": repo,
+                "tool_name": tool,
+                "error_code": ecode,
+                "error_detail": edetail,
+                "shop_ticket": ticket,
+            })
+        return out
+    finally:
+        conn.close()

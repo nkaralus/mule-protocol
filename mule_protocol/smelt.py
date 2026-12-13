@@ -297,12 +297,14 @@ def extract_bloom_steel(conn: sqlite3.Connection) -> Dict[str, int]:
            FROM scrapyard WHERE status = 'raw' ORDER BY session_id, timestamp, id"""
     ).fetchall()
 
-    by_key: Dict[Tuple[str, str, str], List[Tuple[Any, ...]]] = {}
+    by_key: Dict[Tuple[str, str, str, str], List[Tuple[Any, ...]]] = {}
     for r in rows:
-        by_key.setdefault((r[2], r[5], r[4]), []).append(r)
+        # Group repeat faults by locus.entity_or_bone + fault.code when present in diff_summary ("locus=...")
+        locus_key = r[12] if str(r[12] or "").startswith("locus=") else ""
+        by_key.setdefault((r[2], r[5], r[4], locus_key), []).append(r)
 
     stats = {"dpo_single": 0, "sft_multi": 0, "deduplicated": 0, "reward_hack_slag": 0}
-    for (sid, tool, repo), seq in by_key.items():
+    for (sid, tool, repo, _locus_key), seq in by_key.items():
         fail_chain: List[Tuple[Any, ...]] = []
         for r in seq:
             rid, ts, _, fam, _, _, args_json, base_rev, scene_sha, model_fp, ecode, edetail, diff, outcome = r

@@ -230,6 +230,36 @@ class MuleValidator:
 
         return not errs, errs[:_MAX_ERRORS]
 
+    def validate_raw_ticket(
+        self,
+        raw: str,
+        *,
+        expect: Optional[Dict[str, Any]] = None,
+        engine: str = "mule-protocol",
+    ) -> Tuple[bool, Dict[str, Any], List[str], Optional[Dict[str, Any]]]:
+        """Validate raw Mule block and emit a mule.shop_ticket/v1 L1_SYNTAX payload on failure."""
+        ok, block, errs = self.validate_raw(raw, expect=expect)
+        if ok:
+            return True, block, [], None
+        try:
+            from mule_protocol.ticket import build_shop_ticket
+            ticket = build_shop_ticket(
+                layer="L1_SYNTAX",
+                gate="MULE_VALIDATOR",
+                code="L1_SLOT_SYNTAX",
+                message="; ".join(errs[:5]),
+                engine=engine,
+                measured={"raw_bytes": len(raw.encode("utf-8", errors="replace")), "errors": errs[:5]},
+                expected_bound={"max_raw_bytes": self.max_raw, "slots": list(self.slots.keys())},
+                next_tool_hint="Fix slot schema/format and re-validate via MuleValidator.validate_raw",
+            ).to_dict()
+        except Exception:
+            ticket = {
+                "schema": "mule.shop_ticket/v1",
+                "fault": {"layer": "L1_SYNTAX", "gate": "MULE_VALIDATOR", "code": "L1_SLOT_SYNTAX", "message": "; ".join(errs[:5])},
+            }
+        return False, {}, errs, ticket
+
     def _check(self, path: str, v: Any, rules: Dict[str, Any], errs: List[str]) -> None:
         t = rules["type"]
         if t == "string":
