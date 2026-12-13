@@ -15,6 +15,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from bridge.rag2_store import rag2_manifest, rag2_review_approve, rag2_review_reject, rag2_search, rag2_write  # noqa: E402
+from mule_protocol.smelt import (  # noqa: E402
+    export_datasets,
+    promote_bloom_to_pure_steel,
+    query_refinery,
+    refinery_summary,
+    smelt_all,
+)
+
+BF2_ROOT = REPO_ROOT.parent / "bedrock-forge-2"
 
 HOST = "127.0.0.1"
 PORT = 8768
@@ -45,6 +54,18 @@ HTML_CONSOLE = """<!doctype html>
 <div class="wrap">
   <h1>RAG 2: System, Models, Telemetry Bus &amp; Tool Contracts</h1>
   <div id="manifest" class="sub">Loading manifest...</div>
+  <div class="card" style="border-color:#38bdf8;margin-bottom:16px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+      <h3 style="color:#38bdf8;margin:0;">AI Tool Bench / Refinery (<code>Scrapyard -&gt; Bloom Steel -&gt; Pure Steel</code>)</h3>
+      <div style="display:flex;gap:8px;">
+        <button style="background:#0ea5e9;padding:5px 10px;font-size:12px;" onclick="runSmelt()">Smelt Scrapyard</button>
+        <button style="background:#8b5cf6;padding:5px 10px;font-size:12px;" onclick="exportDataset()">Export Local AI Dataset</button>
+      </div>
+    </div>
+    <div id="refineryCounts" class="sub" style="margin:0 0 8px 0;">Loading refinery counts...</div>
+    <div id="refineryStatus" class="sub" style="margin:0 0 8px 0;color:#4ade80;"></div>
+    <div id="bloomQueue" class="sub" style="margin:0;">Loading Bloom Steel ingots...</div>
+  </div>
   <div class="card" style="border-color:#f59e0b;margin-bottom:16px;">
     <h3 style="color:#fbbf24;margin:0 0 8px 0;">Under Review Queue (<code>review_staging</code>)</h3>
     <div id="reviewQueue" class="sub" style="margin:0;">Loading review queue...</div>
@@ -127,7 +148,50 @@ async function rejectItem(id) {
   await fetch('/api/rag2/review/reject', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id, reason:'rejected in console'})});
   await loadManifest(); await loadReviewQueue(); await doSearch();
 }
+async function loadRefinery() {
+  const res = await fetch('/api/refinery/summary');
+  const d = await res.json();
+  const c = d.counts || {};
+  document.getElementById('refineryCounts').textContent =
+    `Scrapyard: ${c.scrapyard_total || 0} (raw: ${c.scrapyard_raw || 0}, slag: ${c.scrapyard_slag || 0}) -> Bloom Steel: ${c.bloom_total || 0} (pending: ${c.bloom_pending || 0}) -> Pure Steel: ${c.pure_steel_total || 0}`;
+  const bq = document.getElementById('bloomQueue');
+  const items = d.pending_bloom || [];
+  if (!items.length) {
+    bq.innerHTML = '<span style="color:#94a3b8;">No pending Bloom Steel ingots. Click Smelt Scrapyard to process new trajectories.</span>';
+    return;
+  }
+  bq.innerHTML = '';
+  for (const b of items) {
+    const row = document.createElement('div');
+    row.style.cssText = 'border-top:1px solid #334155;padding:8px 0;margin-top:6px;';
+    row.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div><b>${b.tool_name}</b> <span style="color:#f87171;">[${b.error_code || 'TRAP'}]</span> <span style="color:#94a3b8;font-size:12px;">(${b.id} | ${b.ai_family || 'ai'})</span></div>
+        <button style="background:#16a34a;padding:4px 10px;font-size:12px;" onclick="forgePureSteel('${b.id}')">Forge Into Pure Steel</button>
+      </div>
+      <div class="meta" style="margin-top:4px;">Rule: ${b.root_cause_rule}</div>
+      <pre style="margin-top:4px;">REJECTED: ${b.rejected_args}\nERROR: ${b.error_detail}\nCHOSEN: ${b.chosen_args}</pre>`;
+    bq.appendChild(row);
+  }
+}
+async function runSmelt() {
+  const res = await fetch('/api/refinery/smelt', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  const d = await res.json();
+  document.getElementById('refineryStatus').textContent = `Smelted: ingested=${(d.ingested||{}).inserted||0}, bloom=${d.bloom_extracted||0}`;
+  await loadRefinery(); await loadManifest();
+}
+async function forgePureSteel(bloomId) {
+  const res = await fetch('/api/refinery/forge', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({bloom_id: bloomId})});
+  const d = await res.json();
+  document.getElementById('refineryStatus').textContent = d.ok ? `Forged ${d.pure_id} (SOP updated: ${d.sop_updated})` : `Error: ${d.error}`;
+  await loadRefinery(); await loadManifest(); await doSearch();
+}
+async function exportDataset() {
+  const res = await fetch('/api/refinery/export', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  const d = await res.json();
+  document.getElementById('refineryStatus').textContent = d.ok ? `Exported SFT (${d.sft_count}) & DPO (${d.dpo_count}) -> data/pure_steel_*.jsonl` : `Error: ${d.error}`;
+}
 loadManifest();
+loadRefinery();
 loadReviewQueue();
 doSearch();
 </script>
@@ -164,6 +228,16 @@ class Rag2Handler(BaseHTTPRequestHandler):
             except ValueError:
                 lim = 12
             self._json(200, rag2_search(q, dom, lim))
+        elif parsed.path == "/api/refinery/summary":
+            self._json(200, refinery_summary())
+        elif parsed.path == "/api/refinery/query":
+            qs = parse_qs(parsed.query)
+            q = qs.get("q", [""])[0]
+            try:
+                lim = int(qs.get("limit", ["5"])[0])
+            except ValueError:
+                lim = 5
+            self._json(200, query_refinery(q, limit=lim))
         else:
             self._json(404, {"error": "not found"})
 
@@ -195,6 +269,18 @@ class Rag2Handler(BaseHTTPRequestHandler):
                 self._json(200, rag2_review_reject(str(payload.get("id", "")), str(payload.get("reason", ""))))
             except ValueError as exc:
                 self._json(400, {"ok": False, "error": str(exc)})
+        elif self.path == "/api/refinery/smelt":
+            self._json(200, smelt_all())
+        elif self.path == "/api/refinery/forge":
+            try:
+                bloom_id = str(payload.get("bloom_id") or payload.get("id") or "")
+                sop_path = BF2_ROOT / "SOP.md" if (BF2_ROOT / "SOP.md").is_file() else None
+                tests_dir = BF2_ROOT / "tests" if (BF2_ROOT / "tests").is_dir() else None
+                self._json(200, promote_bloom_to_pure_steel(bloom_id, sop_path=sop_path, tests_dir=tests_dir))
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+        elif self.path == "/api/refinery/export":
+            self._json(200, export_datasets())
         else:
             self._json(404, {"error": "not found"})
 

@@ -50,6 +50,63 @@ def ensure_rag2_db(db_path: Path = RAG2_DB_PATH) -> sqlite3.Connection:
             payload_json
         )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS scrapyard (
+            id TEXT PRIMARY KEY,
+            timestamp TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            ai_family TEXT NOT NULL DEFAULT '',
+            repo_path TEXT NOT NULL DEFAULT '',
+            tool_name TEXT NOT NULL,
+            full_args_json TEXT NOT NULL DEFAULT '{}',
+            error_code TEXT NOT NULL DEFAULT '',
+            error_detail TEXT NOT NULL DEFAULT '',
+            diff_summary TEXT NOT NULL DEFAULT '',
+            outcome TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'raw',
+            slag_reason TEXT NOT NULL DEFAULT '',
+            source_file TEXT NOT NULL DEFAULT ''
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_scrapyard_session ON scrapyard(session_id, timestamp)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_scrapyard_status ON scrapyard(status)")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS bloom_steel (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL DEFAULT '',
+            ai_family TEXT NOT NULL DEFAULT '',
+            repo_path TEXT NOT NULL DEFAULT '',
+            tool_name TEXT NOT NULL,
+            error_code TEXT NOT NULL DEFAULT '',
+            rejected_args_json TEXT NOT NULL DEFAULT '{}',
+            error_detail TEXT NOT NULL DEFAULT '',
+            chosen_args_json TEXT NOT NULL DEFAULT '{}',
+            working_json_or_code TEXT NOT NULL DEFAULT '',
+            root_cause_rule TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'scrapyard',
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_bloom_status ON bloom_steel(status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_bloom_tool ON bloom_steel(tool_name)")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS pure_steel (
+            id TEXT PRIMARY KEY,
+            bloom_id TEXT NOT NULL DEFAULT '',
+            tool_name TEXT NOT NULL,
+            error_code TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            root_cause_rule TEXT NOT NULL,
+            rejected_args_json TEXT NOT NULL DEFAULT '{}',
+            chosen_args_json TEXT NOT NULL DEFAULT '{}',
+            working_json_or_code TEXT NOT NULL DEFAULT '',
+            sop_rule TEXT NOT NULL DEFAULT '',
+            validator_stub_path TEXT NOT NULL DEFAULT '',
+            promoted_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_pure_tool ON pure_steel(tool_name)")
     conn.commit()
     return conn
 
