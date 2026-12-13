@@ -30,6 +30,13 @@ KINEMATIC_MOLANG_CODES = (
     "COMPOUND_KINEMATIC_CLIP",
     "MOLANG_QUERY_OR_LINK_BROKEN",
 )
+
+CROSS_FILE_REF_CODES = (
+    "DANGLING_RESOURCE_REF",
+    "BROKEN_ENTITY_BRIDGE",
+    "RENDER_CONTROLLER_MISMATCH",
+    "SCRIPT_OR_ITEM_REF_ORPHAN",
+)
 TICKET_STATUSES = ("OPEN", "PATCHED", "DUAL_VERIFIED", "PURE_STEEL", "QUARANTINED")
 
 
@@ -341,6 +348,14 @@ def synthesize_patch_from_ticket(ticket: Dict[str, Any]) -> Optional[Dict[str, A
 
     if raw_code == "MOLANG_QUERY_OR_LINK_BROKEN" or "molang" in raw_code.lower():
         return {"action": "compile_entity", "op": "repair_molang_and_links", "target": target, "default_expr": "0.0", "code": "MOLANG_QUERY_OR_LINK_BROKEN"}
+    if raw_code == "DANGLING_RESOURCE_REF" or "dangling_resource" in raw_code.lower():
+        return {"action": "compile_entity", "op": "bind_dangling_resource_ref", "target": target, "code": "DANGLING_RESOURCE_REF"}
+    if raw_code == "BROKEN_ENTITY_BRIDGE" or "entity_bridge" in raw_code.lower():
+        return {"action": "compile_entity", "op": "align_bp_rp_entity_bridge", "target": target, "code": "BROKEN_ENTITY_BRIDGE"}
+    if raw_code == "RENDER_CONTROLLER_MISMATCH" or "render_controller" in raw_code.lower():
+        return {"action": "compile_entity", "op": "sync_render_controller_keys", "target": target, "code": "RENDER_CONTROLLER_MISMATCH"}
+    if raw_code == "SCRIPT_OR_ITEM_REF_ORPHAN" or "item_ref_orphan" in raw_code.lower() or "script_or_item" in raw_code.lower():
+        return {"action": "compile_entity", "op": "register_item_or_script_ref", "target": target, "code": "SCRIPT_OR_ITEM_REF_ORPHAN"}
 
     code = map_spatial_fault_code(raw_code, msg)
 

@@ -15,9 +15,22 @@ if str(REPO_ROOT) not in sys.path:
 from bridge.rag2_store import RAG2_DB_PATH, ensure_rag2_db  # noqa: E402
 
 
-def classify_quadrant(pass_at_1: float, forced_rate: float) -> Dict[str, Any]:
-    """Classify (Pass@1, gbnf_forced_token_rate) into Q1..Q4 policy."""
+MIN_SAMPLES_FOR_LOCK = 10
+
+
+def classify_quadrant(pass_at_1: float, forced_rate: float, sample_count: Optional[int] = None) -> Dict[str, Any]:
+    """Classify (Pass@1, gbnf_forced_token_rate) into Q1..Q4 policy.
+
+    local_locked needs pass_at_1 >= 0.85, forced_rate <= 0.15 AND sample_count >= MIN_SAMPLES_FOR_LOCK.
+    A Q1 branch with fewer samples stays in probation (rung 1, unlocked) until enough live runs accumulate.
+    sample_count=None skips the sample check (legacy two-argument callers).
+    """
     if pass_at_1 >= 0.85 and forced_rate <= 0.15:
+        if sample_count is not None and sample_count < MIN_SAMPLES_FOR_LOCK:
+            return {
+                "quadrant": "Q1", "mode": "probation", "rung": 1, "weight_multiplier": 1.0,
+                "min_samples": MIN_SAMPLES_FOR_LOCK, "sample_count": int(sample_count),
+            }
         return {"quadrant": "Q1", "mode": "local_locked", "rung": 1, "weight_multiplier": 1.0}
     if pass_at_1 >= 0.85 and forced_rate > 0.15:
         return {"quadrant": "Q2", "mode": "local_caged", "rung": 1, "weight_multiplier": 1.5, "tighten_clamps": True}
@@ -67,7 +80,7 @@ def compile_branch_policy(
     for branch, stats in sorted(agg.items()):
         p1 = round(stats["p1"], 4)
         rate = round(stats["rate"], 4)
-        pol = classify_quadrant(p1, rate)
+        pol = classify_quadrant(p1, rate, int(stats["n"]))
         routing[branch] = {
             **pol,
             "pass_at_1": p1,

@@ -1,0 +1,49 @@
+﻿<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { font-family: Consolas, monospace; background: #0d1117; color: #e6edf3; margin: 0; padding: 12px; font-size: 12px; }
+    h3 { margin: 0 0 8px 0; color: #58a6ff; font-size: 14px; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 10px; margin-bottom: 10px; }
+    .status { font-weight: bold; }
+    .ok { color: #3fb950; }
+    .err { color: #f85149; }
+    input, textarea, button { width: 100%; box-sizing: border-box; background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 4px; padding: 6px; margin-top: 6px; font-family: inherit; font-size: 12px; }
+    button { background: #238636; border-color: #2ea043; font-weight: bold; cursor: pointer; }
+    button.sec { background: #1f6feb; border-color: #388bfd; }
+    pre { background: #010409; border: 1px solid #21262d; padding: 8px; border-radius: 4px; white-space: pre-wrap; max-height: 220px; overflow-y: auto; }
+  </style>
+</head>
+<body>
+  <h3>MULE SOVEREIGN BRIDGE</h3>
+  <div class="card">
+    <div>Host: <span id="status" class="status err">DISCONNECTED</span></div>
+    <button id="btnPing" class="sec">Reconnect & Reindex Repos</button>
+  </div>
+
+  <div class="card">
+    <strong>1. Eyes (Active Tab Capture)</strong>
+    <button id="btnCapture" class="sec">Grab Active Tab Context</button>
+    <textarea id="tabBox" rows="4" placeholder="Captured tab title, URL, and text..."></textarea>
+  </div>
+
+  <div class="card">
+    <strong>2. Local Disk RAG (Read / Write)</strong>
+    <input id="ragQuery" placeholder="Search local repos & notes..." />
+    <button id="btnSearch">Search RAG</button>
+    <input id="noteTag" placeholder="Memory tag (e.g. architecture, minecraft)" />
+    <textarea id="noteBody" rows="3" placeholder="Write persistent memory straight to disk..."></textarea>
+    <button id="btnWrite" class="sec">Save Note to Disk RAG</button>
+  </div>
+
+  <div class="card">
+    <strong>3. Mule Gate / Raw Dispatch</strong>
+    <textarea id="muleInput" rows="3" placeholder='{"target":"local","task":"check"}'></textarea>
+    <button id="btnMule">Run MuleValidator Gate</button>
+  </div>
+
+  <pre id="out">Ready.</pre>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

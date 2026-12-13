@@ -1,0 +1,16 @@
+﻿{
+  "manifest_version": 3,
+  "name": "Mule Sovereign Bridge",
+  "version": "0.1.0",
+  "description": "Local PC RAG memory, active tab eyes, and Mule deterministic worker bridge.",
+  "permissions": ["sidePanel", "nativeMessaging", "activeTab", "scripting", "storage"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Open Mule Bridge"
+  }
+}

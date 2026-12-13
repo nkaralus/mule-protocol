@@ -1,0 +1,9 @@
+﻿{
+    "path":  "C:\\Users\\Nkara\\mule-protocol\\bridge\\chrome_host.bat",
+    "description":  "Mule Sovereign Bridge Native Host",
+    "name":  "com.nkaralus.mule_bridge",
+    "allowed_origins":  [
+                            "chrome-extension://mgfjhbafhkokodngkelhflijoahephod/"
+                        ],
+    "type":  "stdio"
+}

@@ -26,13 +26,34 @@ from urllib.parse import parse_qs, urlparse
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 DB_PATH = REPO_ROOT / "rag" / "workspace_rag.db"
+BUS_TEST_DB_PATH = REPO_ROOT / "data" / "bus_test_rag.sqlite"
 ACTIVITY_LOG_PATH = REPO_ROOT / "data" / "mule_activity.jsonl"
 HOST = "127.0.0.1"
 PORT = 8765
 MAX_ACTIVITY = 2000                       # lines kept in mule_activity.jsonl
 MAX_LOG_LIMIT = 200
-ALLOWED_ORIGINS = {f"http://{h}:{p}" for h in ("127.0.0.1", "localhost") for p in (8765, 8770, 8771)}
+ALLOWED_ORIGINS = {f"http://{h}:{p}" for h in ("127.0.0.1", "localhost") for p in (8765, 8768, 8770, 8771)}
 _ACTIVITY_LOCK = threading.Lock()
+
+
+def query_bus_test_rag(collection: str = "all") -> dict:
+    if not BUS_TEST_DB_PATH.exists():
+        return {"ok": False, "error": "bus_test_rag.sqlite not found"}
+    conn = sqlite3.connect(str(BUS_TEST_DB_PATH))
+    conn.row_factory = sqlite3.Row
+    try:
+        out = {"ok": True}
+        if collection in ("all", "telemetry_events"):
+            out["telemetry_events"] = [dict(r) for r in conn.execute(
+                "SELECT * FROM telemetry_events ORDER BY event_id DESC LIMIT 100"
+            ).fetchall()]
+        if collection in ("all", "context_checkpoints"):
+            out["context_checkpoints"] = [dict(r) for r in conn.execute(
+                "SELECT * FROM context_checkpoints ORDER BY checkpoint_id DESC LIMIT 100"
+            ).fetchall()]
+        return out
+    finally:
+        conn.close()
 
 
 def origin_allowed(origin):
@@ -618,6 +639,12 @@ class RagHandler(BaseHTTPRequestHandler):
             except ValueError:
                 limit = 50
             self._json(200, logs_payload(limit))
+        elif parsed.path == "/api/bus_test":
+            self._json(200, query_bus_test_rag("all"))
+        elif parsed.path == "/api/bus_test/telemetry":
+            self._json(200, query_bus_test_rag("telemetry_events"))
+        elif parsed.path == "/api/bus_test/checkpoints":
+            self._json(200, query_bus_test_rag("context_checkpoints"))
         elif parsed.path == "/api/reindex":
             res = subprocess.run([sys.executable, str(REPO_ROOT / "rag" / "indexer.py")], check=False)
             log_mule_activity("reindex", {"status": "ok" if res.returncode == 0 else "error", "exit_code": res.returncode})

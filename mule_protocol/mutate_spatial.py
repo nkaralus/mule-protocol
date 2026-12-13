@@ -192,6 +192,49 @@ def _verify_mutation_gate(model: Dict[str, Any], expected_code: str) -> Tuple[bo
                     if isinstance(rot, list) and any(isinstance(v, str) and v.count("(") != v.count(")") for v in rot):
                         return True, f"malformed Molang expression in {aname}/{bname}"
         return False, "no broken Molang"
+    if expected_code == "DANGLING_RESOURCE_REF":
+        ce = (model.get("minecraft:client_entity") or {}).get("description") or {}
+        geos = ce.get("geometry") or {}
+        texs = ce.get("textures") or {}
+        known_geos = set(model.get("_available_geometries") or [])
+        known_texs = set(model.get("_available_textures") or [])
+        for k, v in geos.items():
+            if known_geos and v not in known_geos:
+                return True, f"dangling geometry ref {k} -> {v}"
+            if isinstance(v, str) and "missing" in v:
+                return True, f"dangling geometry ref {k} -> {v}"
+        for k, v in texs.items():
+            if known_texs and v not in known_texs:
+                return True, f"dangling texture ref {k} -> {v}"
+            if isinstance(v, str) and "missing" in v:
+                return True, f"dangling texture ref {k} -> {v}"
+        return False, "no dangling resource ref"
+    if expected_code == "BROKEN_ENTITY_BRIDGE":
+        bp_id = ((model.get("minecraft:entity") or {}).get("description") or {}).get("identifier")
+        rp_id = ((model.get("minecraft:client_entity") or {}).get("description") or {}).get("identifier")
+        if bp_id and rp_id and bp_id != rp_id:
+            return True, f"BP/RP identifier mismatch: {bp_id} != {rp_id}"
+        return False, "no broken entity bridge"
+    if expected_code == "RENDER_CONTROLLER_MISMATCH":
+        ce_desc = (model.get("minecraft:client_entity") or {}).get("description") or {}
+        declared_geos = set((ce_desc.get("geometry") or {}).keys())
+        declared_texs = set((ce_desc.get("textures") or {}).keys())
+        rcs = model.get("render_controllers") or {}
+        for rc_name, rc_body in rcs.items():
+            for g_expr in (rc_body.get("geometry") or []):
+                if isinstance(g_expr, str) and g_expr.startswith("Geometry.") and g_expr.split(".", 1)[1] not in declared_geos:
+                    return True, f"render controller {rc_name} references undeclared {g_expr}"
+            for t_expr in (rc_body.get("textures") or []):
+                if isinstance(t_expr, str) and t_expr.startswith("Texture.") and t_expr.split(".", 1)[1] not in declared_texs:
+                    return True, f"render controller {rc_name} references undeclared {t_expr}"
+        return False, "no render controller mismatch"
+    if expected_code == "SCRIPT_OR_ITEM_REF_ORPHAN":
+        item_desc = ((model.get("minecraft:item") or {}).get("components") or {}).get("minecraft:icon")
+        icon_name = item_desc.get("textures", {}).get("default") if isinstance(item_desc, dict) else item_desc
+        tex_atlas = set((model.get("_item_texture_atlas") or {}).keys())
+        if isinstance(icon_name, str) and icon_name not in tex_atlas:
+            return True, f"orphan item icon {icon_name} missing from item_texture.json"
+        return False, "no orphan item/script ref"
     return False, "unknown expected_code"
 
 
@@ -309,6 +352,25 @@ def generate_mutations_for_geo(
     candidates.append(("MOLANG_QUERY_OR_LINK_BROKEN", "unbalanced_molang", {
         "format_version": "1.8.0",
         "animations": {"animation.mob.walk": {"bones": {bname0: {"rotation": {"0.0": ["math.sin(q.anim_time * 360", 0.0, 0.0]}}}}},
+    }))
+    candidates.append(("DANGLING_RESOURCE_REF", "dangling_geo_and_tex", {
+        "format_version": "1.10.0",
+        "minecraft:client_entity": {"description": {"identifier": "forge:mutated_mob", "geometry": {"default": "geometry.missing_body"}, "textures": {"default": "textures/entity/missing_tex"}}},
+    }))
+    candidates.append(("BROKEN_ENTITY_BRIDGE", "mismatched_bp_rp_identifier", {
+        "format_version": "1.16.0",
+        "minecraft:entity": {"description": {"identifier": "forge:mutated_mob_bp"}},
+        "minecraft:client_entity": {"description": {"identifier": "forge:mutated_mob_rp"}},
+    }))
+    candidates.append(("RENDER_CONTROLLER_MISMATCH", "undeclared_rc_geometry_key", {
+        "format_version": "1.10.0",
+        "minecraft:client_entity": {"description": {"identifier": "forge:mutated_mob", "geometry": {"default": "geometry.body"}, "textures": {"default": "textures/entity/body"}}},
+        "render_controllers": {"controller.render.mutated_mob": {"geometry": ["Geometry.ghost_arm"], "textures": ["Texture.default"]}},
+    }))
+    candidates.append(("SCRIPT_OR_ITEM_REF_ORPHAN", "orphan_item_icon_ref", {
+        "format_version": "1.20.50",
+        "minecraft:item": {"description": {"identifier": "forge:mutated_item"}, "components": {"minecraft:icon": {"textures": {"default": "forge_orphan_icon"}}}},
+        "_item_texture_atlas": {"forge_valid_icon": {"textures": "textures/items/valid"}},
     }))
 
     accepted: List[Dict[str, Any]] = []

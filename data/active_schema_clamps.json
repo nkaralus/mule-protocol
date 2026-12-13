@@ -1,0 +1,663 @@
+{
+  "ok": true,
+  "active": {
+    "mcp_tool_contracts:forge2-tool-forge_guide:HANDLER": {
+      "tool_branch": "mcp_tool_contracts:forge2-tool-forge_guide",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "mcp_tool_contracts:forge2-tool-f"
+          ]
+        }
+      }
+    },
+    "mcp_tool_contracts:forge2-tool-model_validate:HANDLER": {
+      "tool_branch": "mcp_tool_contracts:forge2-tool-model_validate",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "mcp_tool_contracts:forge2-tool-m"
+          ]
+        }
+      }
+    },
+    "mcp_tool_contracts:forge2-tool-package_pack:HANDLER": {
+      "tool_branch": "mcp_tool_contracts:forge2-tool-package_pack",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "version": {
+          "type": "string",
+          "pattern": "[0-9]+\\.[0-9]+\\.[0-9]+"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "package_pack"
+          ]
+        },
+        "ranges": {
+          "patch_bump": [
+            1,
+            999
+          ]
+        }
+      }
+    },
+    "mcp_tool_contracts:forge2-tool-package_pack:H_GATE": {
+      "tool_branch": "mcp_tool_contracts:forge2-tool-package_pack",
+      "error_code": "H_GATE",
+      "status": "approved",
+      "validator_slot_rules": {
+        "version": {
+          "type": "string",
+          "pattern": "[0-9]+\\.[0-9]+\\.[0-9]+"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "package_pack"
+          ]
+        },
+        "ranges": {
+          "patch_bump": [
+            1,
+            999
+          ]
+        }
+      }
+    },
+    "mcp_tool_contracts:forge2-tool-render_rig_views:HANDLER": {
+      "tool_branch": "mcp_tool_contracts:forge2-tool-render_rig_views",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "mcp_tool_contracts:forge2-tool-r"
+          ]
+        }
+      }
+    },
+    "mcp_tool_contracts:forge2-op-compile_geo:HANDLER": {
+      "tool_branch": "mcp_tool_contracts:forge2-op-compile_geo",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "mcp_tool_contracts:forge2-op-com"
+          ]
+        }
+      }
+    },
+    "mcp_tool_contracts:forge2-op-generate_concept:H_PARAM": {
+      "tool_branch": "mcp_tool_contracts:forge2-op-generate_concept",
+      "error_code": "H_PARAM",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "mcp_tool_contracts:forge2-op-gen"
+          ]
+        }
+      }
+    },
+    "mcp_tool_contracts:forge2-op-paint_pbr:H_PARAM": {
+      "tool_branch": "mcp_tool_contracts:forge2-op-paint_pbr",
+      "error_code": "H_PARAM",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "mcp_tool_contracts:forge2-op-pai"
+          ]
+        }
+      }
+    },
+    "mcp_tool_contracts:forge2-op-refine_detail_passes:HANDLER": {
+      "tool_branch": "mcp_tool_contracts:forge2-op-refine_detail_passes",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "rig": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "refine_detail_passes"
+          ]
+        },
+        "ranges": {
+          "passes": [
+            1,
+            4
+          ]
+        }
+      }
+    },
+    "mcp_tool_contracts:forge2-tool-visual_gate_check:HANDLER": {
+      "tool_branch": "mcp_tool_contracts:forge2-tool-visual_gate_check",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "entity",
+            "block"
+          ]
+        },
+        "render_sheet": {
+          "type": "boolean"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "visual_gate_check"
+          ]
+        },
+        "ranges": {
+          "distinct_colors_min": [
+            30,
+            256
+          ]
+        }
+      }
+    },
+    "mcp_tool_contracts:forge2-tool-visual_gate_check:H_GATE": {
+      "tool_branch": "mcp_tool_contracts:forge2-tool-visual_gate_check",
+      "error_code": "H_GATE",
+      "status": "approved",
+      "validator_slot_rules": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "entity",
+            "block"
+          ]
+        },
+        "render_sheet": {
+          "type": "boolean"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "visual_gate_check"
+          ]
+        },
+        "ranges": {
+          "distinct_colors_min": [
+            30,
+            256
+          ]
+        }
+      }
+    },
+    "project_init:GI_2": {
+      "tool_branch": "project_init",
+      "error_code": "GI_2",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "project_init"
+          ]
+        }
+      }
+    },
+    "env_probe:HANDLER": {
+      "tool_branch": "env_probe",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "env_probe"
+          ]
+        }
+      }
+    },
+    "render_views:HANDLER": {
+      "tool_branch": "render_views",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "render_views"
+          ]
+        }
+      }
+    },
+    "visual_gate:HANDLER": {
+      "tool_branch": "visual_gate",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "entity",
+            "block"
+          ]
+        },
+        "render_sheet": {
+          "type": "boolean"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "visual_gate_check"
+          ]
+        },
+        "ranges": {
+          "distinct_colors_min": [
+            30,
+            256
+          ]
+        }
+      }
+    },
+    "package_pack:HANDLER": {
+      "tool_branch": "package_pack",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "version": {
+          "type": "string",
+          "pattern": "[0-9]+\\.[0-9]+\\.[0-9]+"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "package_pack"
+          ]
+        },
+        "ranges": {
+          "patch_bump": [
+            1,
+            999
+          ]
+        }
+      }
+    },
+    "export_model:GI_2": {
+      "tool_branch": "export_model",
+      "error_code": "GI_2",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "export_model"
+          ]
+        }
+      }
+    },
+    "model_validate:GI_2": {
+      "tool_branch": "model_validate",
+      "error_code": "GI_2",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "model_validate"
+          ]
+        }
+      }
+    },
+    "project_init:HANDLER": {
+      "tool_branch": "project_init",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "project_init"
+          ]
+        }
+      }
+    },
+    "studio_rig_from_reference:HANDLER": {
+      "tool_branch": "studio_rig_from_reference",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "studio_rig_from_reference"
+          ]
+        }
+      }
+    },
+    "visual_gate_check:HANDLER": {
+      "tool_branch": "visual_gate_check",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "entity",
+            "block"
+          ]
+        },
+        "render_sheet": {
+          "type": "boolean"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "visual_gate_check"
+          ]
+        },
+        "ranges": {
+          "distinct_colors_min": [
+            30,
+            256
+          ]
+        }
+      }
+    },
+    "visual_gate_check:H_GATE": {
+      "tool_branch": "visual_gate_check",
+      "error_code": "H_GATE",
+      "status": "approved",
+      "validator_slot_rules": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "entity",
+            "block"
+          ]
+        },
+        "render_sheet": {
+          "type": "boolean"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "visual_gate_check"
+          ]
+        },
+        "ranges": {
+          "distinct_colors_min": [
+            30,
+            256
+          ]
+        }
+      }
+    },
+    "forge_guide:HANDLER": {
+      "tool_branch": "forge_guide",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "forge_guide"
+          ]
+        }
+      }
+    },
+    "studio_build.paint_pbr:H_PARAM": {
+      "tool_branch": "studio_build.paint_pbr",
+      "error_code": "H_PARAM",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "paint_pbr"
+          ]
+        }
+      }
+    },
+    "studio_build.generate_concept:H_PARAM": {
+      "tool_branch": "studio_build.generate_concept",
+      "error_code": "H_PARAM",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "generate_concept"
+          ]
+        }
+      }
+    },
+    "model_validate:HANDLER": {
+      "tool_branch": "model_validate",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "model_validate"
+          ]
+        }
+      }
+    },
+    "render_rig_views:HANDLER": {
+      "tool_branch": "render_rig_views",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "render_rig_views"
+          ]
+        }
+      }
+    },
+    "studio_build.compile_geo:HANDLER": {
+      "tool_branch": "studio_build.compile_geo",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "compile_geo"
+          ]
+        }
+      }
+    },
+    "package_pack:H_GATE": {
+      "tool_branch": "package_pack",
+      "error_code": "H_GATE",
+      "status": "approved",
+      "validator_slot_rules": {
+        "version": {
+          "type": "string",
+          "pattern": "[0-9]+\\.[0-9]+\\.[0-9]+"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "package_pack"
+          ]
+        },
+        "ranges": {
+          "patch_bump": [
+            1,
+            999
+          ]
+        }
+      }
+    },
+    "studio_build.refine_detail_passes:HANDLER": {
+      "tool_branch": "studio_build.refine_detail_passes",
+      "error_code": "HANDLER",
+      "status": "approved",
+      "validator_slot_rules": {
+        "rig": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "refine_detail_passes"
+          ]
+        },
+        "ranges": {
+          "passes": [
+            1,
+            4
+          ]
+        }
+      }
+    }
+  },
+  "quarantined": []
+}

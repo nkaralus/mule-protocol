@@ -1,0 +1,17 @@
+{
+  "syntax_dpo": {
+    "file": "pure_steel_dpo_syntax.jsonl",
+    "beta": 0.1
+  },
+  "gates_dpo": {
+    "file": "pure_steel_dpo_gates.jsonl",
+    "beta": 0.2
+  },
+  "layer_weights": {
+    "L1_SYNTAX": 1.0,
+    "L2_GATE": 2.5,
+    "L3_VISUAL": 4.0,
+    "L4_RUNTIME_FIXTURE": 4.0
+  },
+  "l1_max_share": 0.15
+}

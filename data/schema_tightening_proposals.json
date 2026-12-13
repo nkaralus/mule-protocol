@@ -1,0 +1,723 @@
+{
+  "ok": true,
+  "count": 30,
+  "proposals": [
+    {
+      "tool_branch": "mcp_tool_contracts:forge2-tool-forge_guide",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "mcp_tool_contracts:forge2-tool-f"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for mcp_tool_contracts:forge2-tool-forge_guide to prevent HANDLER.",
+      "fix_formula": "Validate arguments and prerequisites for mcp_tool_contracts:forge2-tool-forge_guide before execution."
+    },
+    {
+      "tool_branch": "mcp_tool_contracts:forge2-tool-model_validate",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "mcp_tool_contracts:forge2-tool-m"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for mcp_tool_contracts:forge2-tool-model_validate to prevent HANDLER.",
+      "fix_formula": "Validate arguments and prerequisites for mcp_tool_contracts:forge2-tool-model_validate before execution."
+    },
+    {
+      "tool_branch": "mcp_tool_contracts:forge2-tool-package_pack",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "version": {
+          "type": "string",
+          "pattern": "[0-9]+\\.[0-9]+\\.[0-9]+"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "package_pack"
+          ]
+        },
+        "ranges": {
+          "patch_bump": [
+            1,
+            999
+          ]
+        }
+      },
+      "rule_text": "package_pack requires bumped [major, minor, patch] and passed visual_gate_check.",
+      "fix_formula": "Run visual_gate_check and bump manifest patch version before package_pack."
+    },
+    {
+      "tool_branch": "mcp_tool_contracts:forge2-tool-package_pack",
+      "error_code": "H_GATE",
+      "failures": 7,
+      "validator_slot_rules": {
+        "version": {
+          "type": "string",
+          "pattern": "[0-9]+\\.[0-9]+\\.[0-9]+"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "package_pack"
+          ]
+        },
+        "ranges": {
+          "patch_bump": [
+            1,
+            999
+          ]
+        }
+      },
+      "rule_text": "package_pack requires bumped [major, minor, patch] and passed visual_gate_check.",
+      "fix_formula": "Run visual_gate_check and bump manifest patch version before package_pack."
+    },
+    {
+      "tool_branch": "mcp_tool_contracts:forge2-tool-render_rig_views",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "mcp_tool_contracts:forge2-tool-r"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for mcp_tool_contracts:forge2-tool-render_rig_views to prevent HANDLER.",
+      "fix_formula": "Validate arguments and prerequisites for mcp_tool_contracts:forge2-tool-render_rig_views before execution."
+    },
+    {
+      "tool_branch": "mcp_tool_contracts:forge2-op-compile_geo",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "mcp_tool_contracts:forge2-op-com"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for mcp_tool_contracts:forge2-op-compile_geo to prevent HANDLER.",
+      "fix_formula": "Validate arguments and prerequisites for mcp_tool_contracts:forge2-op-compile_geo before execution."
+    },
+    {
+      "tool_branch": "mcp_tool_contracts:forge2-op-generate_concept",
+      "error_code": "H_PARAM",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "mcp_tool_contracts:forge2-op-gen"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for mcp_tool_contracts:forge2-op-generate_concept to prevent H_PARAM.",
+      "fix_formula": "Validate arguments and prerequisites for mcp_tool_contracts:forge2-op-generate_concept before execution."
+    },
+    {
+      "tool_branch": "mcp_tool_contracts:forge2-op-paint_pbr",
+      "error_code": "H_PARAM",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "mcp_tool_contracts:forge2-op-pai"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for mcp_tool_contracts:forge2-op-paint_pbr to prevent H_PARAM.",
+      "fix_formula": "Validate arguments and prerequisites for mcp_tool_contracts:forge2-op-paint_pbr before execution."
+    },
+    {
+      "tool_branch": "mcp_tool_contracts:forge2-op-refine_detail_passes",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "rig": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "refine_detail_passes"
+          ]
+        },
+        "ranges": {
+          "passes": [
+            1,
+            4
+          ]
+        }
+      },
+      "rule_text": "studio_build.refine_detail_passes requires a valid compiled rig and bounded pass count [1, 4].",
+      "fix_formula": "Verify src/rigs/<rig>.rig.json exists via inspect_rig before refine_detail_passes."
+    },
+    {
+      "tool_branch": "mcp_tool_contracts:forge2-tool-visual_gate_check",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "entity",
+            "block"
+          ]
+        },
+        "render_sheet": {
+          "type": "boolean"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "visual_gate_check"
+          ]
+        },
+        "ranges": {
+          "distinct_colors_min": [
+            30,
+            256
+          ]
+        }
+      },
+      "rule_text": "visual_gate_check requires rendered 2x2 SoM sheet and >= 30 distinct albedo colors before query.",
+      "fix_formula": "Run render_rig_views + paint_pbr before visual_gate_check."
+    },
+    {
+      "tool_branch": "mcp_tool_contracts:forge2-tool-visual_gate_check",
+      "error_code": "H_GATE",
+      "failures": 7,
+      "validator_slot_rules": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "entity",
+            "block"
+          ]
+        },
+        "render_sheet": {
+          "type": "boolean"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "visual_gate_check"
+          ]
+        },
+        "ranges": {
+          "distinct_colors_min": [
+            30,
+            256
+          ]
+        }
+      },
+      "rule_text": "visual_gate_check requires rendered 2x2 SoM sheet and >= 30 distinct albedo colors before query.",
+      "fix_formula": "Run render_rig_views + paint_pbr before visual_gate_check."
+    },
+    {
+      "tool_branch": "project_init",
+      "error_code": "GI_2",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "project_init"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for project_init to prevent GI_2.",
+      "fix_formula": "Validate arguments and prerequisites for project_init before execution."
+    },
+    {
+      "tool_branch": "env_probe",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "env_probe"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for env_probe to prevent HANDLER.",
+      "fix_formula": "Validate arguments and prerequisites for env_probe before execution."
+    },
+    {
+      "tool_branch": "render_views",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "render_views"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for render_views to prevent HANDLER.",
+      "fix_formula": "Validate arguments and prerequisites for render_views before execution."
+    },
+    {
+      "tool_branch": "visual_gate",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "entity",
+            "block"
+          ]
+        },
+        "render_sheet": {
+          "type": "boolean"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "visual_gate_check"
+          ]
+        },
+        "ranges": {
+          "distinct_colors_min": [
+            30,
+            256
+          ]
+        }
+      },
+      "rule_text": "visual_gate_check requires rendered 2x2 SoM sheet and >= 30 distinct albedo colors before query.",
+      "fix_formula": "Run render_rig_views + paint_pbr before visual_gate_check."
+    },
+    {
+      "tool_branch": "package_pack",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "version": {
+          "type": "string",
+          "pattern": "[0-9]+\\.[0-9]+\\.[0-9]+"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "package_pack"
+          ]
+        },
+        "ranges": {
+          "patch_bump": [
+            1,
+            999
+          ]
+        }
+      },
+      "rule_text": "package_pack requires bumped [major, minor, patch] and passed visual_gate_check.",
+      "fix_formula": "Run visual_gate_check and bump manifest patch version before package_pack."
+    },
+    {
+      "tool_branch": "export_model",
+      "error_code": "GI_2",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "export_model"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for export_model to prevent GI_2.",
+      "fix_formula": "Validate arguments and prerequisites for export_model before execution."
+    },
+    {
+      "tool_branch": "model_validate",
+      "error_code": "GI_2",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "model_validate"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for model_validate to prevent GI_2.",
+      "fix_formula": "Validate arguments and prerequisites for model_validate before execution."
+    },
+    {
+      "tool_branch": "project_init",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "project_init"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for project_init to prevent HANDLER.",
+      "fix_formula": "Validate arguments and prerequisites for project_init before execution."
+    },
+    {
+      "tool_branch": "studio_rig_from_reference",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "studio_rig_from_reference"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for studio_rig_from_reference to prevent HANDLER.",
+      "fix_formula": "Validate arguments and prerequisites for studio_rig_from_reference before execution."
+    },
+    {
+      "tool_branch": "visual_gate_check",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "entity",
+            "block"
+          ]
+        },
+        "render_sheet": {
+          "type": "boolean"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "visual_gate_check"
+          ]
+        },
+        "ranges": {
+          "distinct_colors_min": [
+            30,
+            256
+          ]
+        }
+      },
+      "rule_text": "visual_gate_check requires rendered 2x2 SoM sheet and >= 30 distinct albedo colors before query.",
+      "fix_formula": "Run render_rig_views + paint_pbr before visual_gate_check."
+    },
+    {
+      "tool_branch": "visual_gate_check",
+      "error_code": "H_GATE",
+      "failures": 7,
+      "validator_slot_rules": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "entity",
+            "block"
+          ]
+        },
+        "render_sheet": {
+          "type": "boolean"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "visual_gate_check"
+          ]
+        },
+        "ranges": {
+          "distinct_colors_min": [
+            30,
+            256
+          ]
+        }
+      },
+      "rule_text": "visual_gate_check requires rendered 2x2 SoM sheet and >= 30 distinct albedo colors before query.",
+      "fix_formula": "Run render_rig_views + paint_pbr before visual_gate_check."
+    },
+    {
+      "tool_branch": "forge_guide",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "forge_guide"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for forge_guide to prevent HANDLER.",
+      "fix_formula": "Validate arguments and prerequisites for forge_guide before execution."
+    },
+    {
+      "tool_branch": "studio_build.paint_pbr",
+      "error_code": "H_PARAM",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "paint_pbr"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for studio_build.paint_pbr to prevent H_PARAM.",
+      "fix_formula": "Validate arguments and prerequisites for studio_build.paint_pbr before execution."
+    },
+    {
+      "tool_branch": "studio_build.generate_concept",
+      "error_code": "H_PARAM",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "generate_concept"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for studio_build.generate_concept to prevent H_PARAM.",
+      "fix_formula": "Validate arguments and prerequisites for studio_build.generate_concept before execution."
+    },
+    {
+      "tool_branch": "model_validate",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "model_validate"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for model_validate to prevent HANDLER.",
+      "fix_formula": "Validate arguments and prerequisites for model_validate before execution."
+    },
+    {
+      "tool_branch": "render_rig_views",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "render_rig_views"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for render_rig_views to prevent HANDLER.",
+      "fix_formula": "Validate arguments and prerequisites for render_rig_views before execution."
+    },
+    {
+      "tool_branch": "studio_build.compile_geo",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "op": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "compile_geo"
+          ]
+        }
+      },
+      "rule_text": "Tighten schema bounds for studio_build.compile_geo to prevent HANDLER.",
+      "fix_formula": "Validate arguments and prerequisites for studio_build.compile_geo before execution."
+    },
+    {
+      "tool_branch": "package_pack",
+      "error_code": "H_GATE",
+      "failures": 7,
+      "validator_slot_rules": {
+        "version": {
+          "type": "string",
+          "pattern": "[0-9]+\\.[0-9]+\\.[0-9]+"
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "package_pack"
+          ]
+        },
+        "ranges": {
+          "patch_bump": [
+            1,
+            999
+          ]
+        }
+      },
+      "rule_text": "package_pack requires bumped [major, minor, patch] and passed visual_gate_check.",
+      "fix_formula": "Run visual_gate_check and bump manifest patch version before package_pack."
+    },
+    {
+      "tool_branch": "studio_build.refine_detail_passes",
+      "error_code": "HANDLER",
+      "failures": 7,
+      "validator_slot_rules": {
+        "rig": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        }
+      },
+      "compile_clamps_default": {
+        "enums": {
+          "op": [
+            "refine_detail_passes"
+          ]
+        },
+        "ranges": {
+          "passes": [
+            1,
+            4
+          ]
+        }
+      },
+      "rule_text": "studio_build.refine_detail_passes requires a valid compiled rig and bounded pass count [1, 4].",
+      "fix_formula": "Verify src/rigs/<rig>.rig.json exists via inspect_rig before refine_detail_passes."
+    }
+  ]
+}

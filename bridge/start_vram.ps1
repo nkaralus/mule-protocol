@@ -13,8 +13,13 @@
                        cold experts stream from RAM via --n-cpu-moe (or your own -OverrideTensor).
                        Needs a GGUF; see the message printed if it is missing. 3-strike NAK failures are
                        logged to bridge/dlq.jsonl by the bus.
+  -Mode brain          Cora's resident Qwen 3B-class brain / router on :8082 (independent of the other modes:
+                       it never stops :8080 / :8081, and their mode switches never stop it). The engine is the
+                       first that exists: -BrainExe, llama-server.exe in -RuntimeDir, llama-server on PATH, then
+                       ollama (PATH or %LOCALAPPDATA%\Programs\Ollama, served with OLLAMA_HOST=127.0.0.1:8082).
+                       llama-server loads -BrainModel, or the first GGUF found in -BrainModelSearch.
 
-  Every mode stops stale llama-server processes first (unless -Reuse), launches with -ngl 99, polls
+  Every mode except brain stops stale llama-server processes first (unless -Reuse; the :8082 brain is spared), launches with -ngl 99, polls
   /health until 200 and checks the log for "offloaded N/N layers to GPU". Preflight (files, VRAM/RAM
   budget) runs BEFORE anything is stopped. -DryRun does the preflight and prints the plan, nothing else.
   On success the mode is saved to ~\.mule\mode.json so mule_tool.py knows the URLs and whether to swap.
@@ -29,7 +34,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("worker-only", "sequential", "concurrent", "overnight-26b")][string]$Mode = "worker-only",
+    [ValidateSet("worker-only", "sequential", "concurrent", "overnight-26b", "brain")][string]$Mode = "worker-only",
     [ValidateSet("eyes", "worker")][string]$Phase = "worker",
     [string]$RuntimeDir    = "C:\Users\Nkara\bedrock-settlement-runtime\tools\llama_vk",
     [string]$Model         = "..\models\qwen2.5-coder-14b.gguf",
@@ -48,6 +53,18 @@ param(
     [int]$Big26bLayers     = 30,    # gemma26b/config.json: num_hidden_layers
     [int]$HotExpertLayers  = 8,     # layers whose experts stay in VRAM; the other layers' experts go to RAM
     [string]$OverrideTensor = "",   # raw -ot value, replaces the --n-cpu-moe split
+    [int]$BrainPort        = 8082,
+    [string]$BrainExe      = "",    # explicit llama-server.exe or ollama.exe for the brain
+    [string]$BrainModel    = "",    # explicit GGUF for llama-server; empty = first hit in -BrainModelSearch
+    [string[]]$BrainModelSearch = @(
+        "..\models\qwen2.5-3b-instruct*.gguf",
+        "..\models\Qwen2.5-3B-Instruct*.gguf",
+        "C:\InvokeAI\models\*\Qwen_3_4b*.gguf",
+        "C:\Users\Nkara\invokeai\models\*\Qwen_3_4b*.gguf"),
+    [string]$BrainOllamaModel = "qwen2.5:3b",
+    [string]$BrainOllamaAlias = "qwen2.5-3b-instruct",   # the model name CoraMuleBridge / Cora send
+    [int]$BrainContext     = 4096,
+    [int]$BrainGpuLayers   = 99,
     [int]$PerServerOverheadMiB = 1500,
     [int]$HostReserveMiB   = 4096,  # RAM left for Windows and everything else
     [int]$TimeoutSec       = 600,
@@ -56,6 +73,25 @@ param(
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
+
+# ---- models come from ~/.forge_models.json (C:i-models\...) unless the caller passed an explicit path ------------------
+# :8080 coder -> workers.coder.gguf_path (Qwen 3 8B Q4_K_M); :8081 eyes -> workers.eyes.gguf_path (Gemma 4 E2B Q4_K_M, text-only
+# unless workers.eyes.mmproj_path exists); :8082 brain -> workers.brain.gguf_path (Qwen 3 4B Q6_K).
+$ForgeModelsJson = Join-Path $env:USERPROFILE ".forge_models.json"
+$script:Manifest = $null
+if (Test-Path $ForgeModelsJson) { try { $script:Manifest = Get-Content $ForgeModelsJson -Raw | ConvertFrom-Json } catch { Write-Warning "unreadable $ForgeModelsJson : $_" } }
+function Get-ManifestPath([string]$Role, [string]$Key) {
+    if ($null -eq $script:Manifest) { return $null }
+    $w = $script:Manifest.workers.$Role
+    if ($null -eq $w) { return $null }
+    $v = $w.$Key
+    if ($v -and (Test-Path $v)) { return [string]$v }
+    return $null
+}
+if (-not $PSBoundParameters.ContainsKey("Model"))      { $m = Get-ManifestPath "coder" "gguf_path"; if ($m) { $Model = $m } }
+if (-not $PSBoundParameters.ContainsKey("GemmaModel")) { $m = Get-ManifestPath "eyes" "gguf_path";  if ($m) { $GemmaModel = $m } }
+if (-not $PSBoundParameters.ContainsKey("GemmaMmproj")) { $m = Get-ManifestPath "eyes" "mmproj_path"; if ($m) { $GemmaMmproj = $m } }
+if (-not $PSBoundParameters.ContainsKey("BrainModel")) { $m = Get-ManifestPath "brain" "gguf_path"; if ($m) { $BrainModel = $m } }
 $exe    = Join-Path $RuntimeDir "llama-server.exe"
 $logDir = Join-Path $PSScriptRoot "logs"
 $modeFile = if ($env:MULE_MODE_FILE) { $env:MULE_MODE_FILE } else { Join-Path $HOME ".mule\mode.json" }
@@ -86,8 +122,15 @@ function Assert-Budget([string]$What, [int]$NeedMiB, $HaveMiB, [string]$Advice) 
         throw "$What does not fit: ~$NeedMiB MiB needed, $HaveMiB MiB available. Nothing was stopped.`n$Advice -Force skips this check."
     }
 }
-function Stop-LlamaServers {
-    $stale = Get-Process -Name "llama-server" -ErrorAction SilentlyContinue
+function Get-BrainPids {
+    # llama-server processes serving the brain port (found by their command line)
+    @(Get-CimInstance Win32_Process -Filter "Name = 'llama-server.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match "--port\s+$BrainPort(\s|$)" } | ForEach-Object { [int]$_.ProcessId })
+}
+function Stop-LlamaServers([switch]$BrainOnly) {
+    $brainPids = Get-BrainPids
+    $stale = Get-Process -Name "llama-server" -ErrorAction SilentlyContinue |
+        Where-Object { if ($BrainOnly) { $brainPids -contains $_.Id } else { $brainPids -notcontains $_.Id } }
     if ($stale) {
         Write-Host "Stopping llama-server (PID $($stale.Id -join ', '))"
         $stale | Stop-Process -Force
@@ -142,25 +185,133 @@ function Start-Node([string]$Name, [string]$ModelPath, [int]$NodePort, [int]$Ctx
     Write-Host "OK: $Name PID $($proc.Id) healthy on :$NodePort"
 }
 
+function Resolve-BrainEngine {
+    # -> @{ Kind = "llama" | "ollama"; Path = <exe> }, or $null
+    if ($BrainExe) {
+        if (-not (Test-Path $BrainExe)) { throw "-BrainExe not found: $BrainExe" }
+        $kind = if ((Split-Path $BrainExe -Leaf) -match "^ollama") { "ollama" } else { "llama" }
+        return @{ Kind = $kind; Path = (Resolve-Path $BrainExe).Path }
+    }
+    if (Test-Path $exe) { return @{ Kind = "llama"; Path = $exe } }
+    $onPath = Get-Command "llama-server" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($onPath) { return @{ Kind = "llama"; Path = $onPath.Source } }
+    $ollama = Get-Command "ollama" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($ollama) { return @{ Kind = "ollama"; Path = $ollama.Source } }
+    $ollamaDefault = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
+    if (Test-Path $ollamaDefault) { return @{ Kind = "ollama"; Path = $ollamaDefault } }
+    return $null
+}
+function Resolve-BrainModel {
+    if ($BrainModel) { return (Resolve-Rel $BrainModel) }
+    foreach ($pattern in $BrainModelSearch) {
+        $glob = if ([System.IO.Path]::IsPathRooted($pattern)) { $pattern } else { Join-Path $RuntimeDir $pattern }  # GetFullPath rejects '*' on .NET Framework
+        $hit = Get-ChildItem -Path $glob -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer } |
+            Sort-Object Length | Select-Object -First 1
+        if ($hit) { return $hit.FullName }
+    }
+    return $null
+}
+function Test-OllamaHealth([int]$p) {
+    try { return (Invoke-WebRequest -Uri "http://127.0.0.1:$p/api/version" -UseBasicParsing -TimeoutSec 2).StatusCode -eq 200 }
+    catch { return $false }
+}
+function Start-OllamaBrain([string]$OllamaExe) {
+    $hostValue = "127.0.0.1:$BrainPort"
+    if ($DryRun) {
+        Write-Host "DRYRUN launch brain: OLLAMA_HOST=$hostValue $OllamaExe serve; then pull $BrainOllamaModel and alias it as $BrainOllamaAlias"
+        return
+    }
+    if (-not (Test-OllamaHealth $BrainPort)) {
+        New-Item -ItemType Directory -Force $logDir | Out-Null
+        $previous = $env:OLLAMA_HOST
+        $env:OLLAMA_HOST = $hostValue                  # inherited by the child; restored below
+        try {
+            $proc = Start-Process -FilePath $OllamaExe -ArgumentList "serve" -WindowStyle Hidden -PassThru `
+                -RedirectStandardOutput (Join-Path $logDir "brain.out.log") -RedirectStandardError (Join-Path $logDir "brain.err.log")
+        } finally { $env:OLLAMA_HOST = $previous }
+        $deadline = (Get-Date).AddSeconds($TimeoutSec)
+        while (-not (Test-OllamaHealth $BrainPort)) {
+            if ($proc.HasExited) { throw "ollama serve exited early (code $($proc.ExitCode)). See $logDir\brain.err.log" }
+            if ((Get-Date) -gt $deadline) { throw "ollama serve timed out after ${TimeoutSec}s on :$BrainPort" }
+            Start-Sleep -Seconds 2
+        }
+        Write-Host "OK: ollama serve PID $($proc.Id) on :$BrainPort"
+    } else {
+        Write-Host "OK: ollama already serving on :$BrainPort"
+    }
+    $previous = $env:OLLAMA_HOST
+    $env:OLLAMA_HOST = $hostValue
+    try {
+        & $OllamaExe pull $BrainOllamaModel
+        if ($LASTEXITCODE -ne 0) { throw "ollama pull $BrainOllamaModel failed (exit $LASTEXITCODE)" }
+        & $OllamaExe cp $BrainOllamaModel $BrainOllamaAlias      # Cora asks for "$BrainOllamaAlias" by name
+        if ($LASTEXITCODE -ne 0) { throw "ollama cp $BrainOllamaModel $BrainOllamaAlias failed (exit $LASTEXITCODE)" }
+    } finally { $env:OLLAMA_HOST = $previous }
+    Write-Host "OK: brain ready on :$BrainPort (ollama, model $BrainOllamaAlias)"
+}
+
+# ---- brain (:8082): its own path, never touches :8080 / :8081 ------------------------------
+if ($Mode -eq "brain") {
+    $engine = Resolve-BrainEngine
+    if ($null -eq $engine) {
+        throw @"
+No brain engine on this machine: no -BrainExe, no $exe, no llama-server on PATH, no ollama.
+Install one, then run this again:
+  llama.cpp Vulkan build (matches the RTX 5070): see llama_server.acquire.download in $HOME\.forge_models.json
+    (it unpacks llama-server.exe into $RuntimeDir)
+  or Ollama for Windows (https://ollama.com/download), which this mode serves on :$BrainPort and pulls $BrainOllamaModel into.
+"@
+    }
+    if ($engine.Kind -eq "ollama") {
+        Start-OllamaBrain $engine.Path
+        exit 0
+    }
+    $brainGguf = Resolve-BrainModel
+    if (-not $brainGguf -or -not (Test-Path $brainGguf)) {
+        throw "No brain GGUF: pass -BrainModel or put one matching -BrainModelSearch in place ($($BrainModelSearch -join '; ')). See workers.brain.acquire in $HOME\.forge_models.json."
+    }
+    $total = Get-VramTotalMiB
+    $used = Get-VramUsedMiB
+    $free = if ($null -ne $total -and $null -ne $used) { $total - $used } else { $null }
+    Assert-Budget "brain beside whatever is loaded" ((MiB $brainGguf) + $PerServerOverheadMiB) $free `
+        "Free the GPU first (-Mode sequential stops the 14B worker between slots) or pass -BrainGpuLayers 0 for CPU."
+    if ($DryRun) {
+        Write-Host "DRYRUN: would stop only the old brain (llama-server --port $BrainPort), never :$Port / :$GemmaPort"
+    } elseif (-not ($Reuse -and (Test-Health $BrainPort))) {
+        Stop-LlamaServers -BrainOnly
+    }
+    $exe = $engine.Path
+    $RuntimeDir = Split-Path $exe
+    Start-Node "brain" $brainGguf $BrainPort $BrainContext $BrainGpuLayers @("--alias", $BrainOllamaAlias)
+    if ($DryRun) { Write-Host "DRYRUN: mode 'brain' preflight passed. Nothing was stopped, started or saved."; exit 0 }
+    Write-Host "OK: brain ready on :$BrainPort (llama-server, $brainGguf). ~\.mule\mode.json is unchanged (it tracks :8080 / :8081)."
+    exit 0
+}
+
 # ---- preflight (nothing is stopped until this passes) ---------------------------------------
 if (-not (Test-Path $exe)) { throw "llama-server.exe not found: $exe" }
 $qwen = Resolve-Rel $Model
 $vram = Get-VramTotalMiB
 $gemma = Resolve-Rel $GemmaModel
 $mmproj = Resolve-Rel $GemmaMmproj
-$gemmaHint = "Put a multimodal Gemma GGUF and its mmproj in tools\models, or pass -GemmaModel / -GemmaMmproj."
+$gemmaHint = "Gemma 4 E2B is expected at workers.eyes.gguf_path in ~/.forge_models.json (C:i-models\gemma); or pass -GemmaModel / -GemmaMmproj."
+# Gemma 4 E2B ships without a vision projector here: it then runs text-only (planner/teacher, fold_system) and image audits need an mmproj.
+$hasMmproj = Test-Path $mmproj
+$gemmaExtra = @()
+if ($hasMmproj) { $gemmaExtra = @("--mmproj", $mmproj) } else { Write-Warning "no mmproj at $mmproj : eyes (:8081) starts text-only" }
+$gemmaArgs = @("-lm", "none")
 
 switch ($Mode) {
     "worker-only" { Assert-Files @($qwen) "Pass -Model." }
     "concurrent" {
-        Assert-Files @($qwen, $gemma, $mmproj) $gemmaHint
-        Assert-Budget "concurrent (Qwen + Gemma)" ((MiB $qwen) + (MiB $gemma) + (MiB $mmproj) + 2 * $PerServerOverheadMiB) $vram `
+        Assert-Files @($qwen, $gemma) $gemmaHint
+        Assert-Budget "concurrent (Qwen + Gemma)" ((MiB $qwen) + (MiB $gemma) + $(if ($hasMmproj) { MiB $mmproj } else { 0 }) + 2 * $PerServerOverheadMiB) $vram `
             "Use -Mode sequential (one model at a time) or -Mode worker-only."
     }
     "sequential" {
         if ($Phase -eq "eyes") {
-            Assert-Files @($gemma, $mmproj) $gemmaHint
-            Assert-Budget "eyes alone (Gemma)" ((MiB $gemma) + (MiB $mmproj) + $PerServerOverheadMiB) $vram "Use a smaller Gemma quant."
+            Assert-Files @($gemma) $gemmaHint
+            Assert-Budget "eyes alone (Gemma)" ((MiB $gemma) + $(if ($hasMmproj) { MiB $mmproj } else { 0 }) + $PerServerOverheadMiB) $vram "Use a smaller Gemma quant."
         } else {
             Assert-Files @($qwen) "Pass -Model."
             Assert-Budget "worker alone (Qwen)" ((MiB $qwen) + $PerServerOverheadMiB) $vram "Use a smaller Qwen quant or -Context."
@@ -203,17 +354,17 @@ if ($Mode -eq "sequential" -and -not $Reuse -and -not $DryRun) {
         exit 0
     }
 }
-if ($DryRun) { Write-Host "DRYRUN: would stop all llama-server processes first" }
+if ($DryRun) { Write-Host "DRYRUN: would stop all llama-server processes first (except the :$BrainPort brain)" }
 elseif (-not $Reuse) { Stop-LlamaServers }
 
 switch ($Mode) {
     "worker-only" { Start-Node "worker" $qwen $Port $Context $GpuLayers @() }
     "concurrent"  {
         Start-Node "worker" $qwen $Port $Context $GpuLayers @()
-        Start-Node "eyes" $gemma $GemmaPort $GemmaContext $GemmaGpuLayers @("--mmproj", $mmproj)
+        Start-Node "eyes" $gemma $GemmaPort $GemmaContext $GemmaGpuLayers ($gemmaArgs + $gemmaExtra)
     }
     "sequential"  {
-        if ($Phase -eq "eyes") { Start-Node "eyes" $gemma $GemmaPort $GemmaContext $GemmaGpuLayers @("--mmproj", $mmproj) }
+        if ($Phase -eq "eyes") { Start-Node "eyes" $gemma $GemmaPort $GemmaContext $GemmaGpuLayers ($gemmaArgs + $gemmaExtra) }
         else                   { Start-Node "worker" $qwen $Port $Context $GpuLayers @() }
     }
     "overnight-26b" {
