@@ -70,7 +70,10 @@ param(
     [int]$TimeoutSec       = 600,
     [switch]$Reuse,
     [switch]$Force,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [string]$PromotedGgufDir = "C:\Users\Nkara\mule-protocol\models\gguf",
+    [switch]$UsePromotedAdapters,
+    [switch]$RollbackAdapters
 )
 $ErrorActionPreference = "Stop"
 
@@ -92,6 +95,26 @@ if (-not $PSBoundParameters.ContainsKey("Model"))      { $m = Get-ManifestPath "
 if (-not $PSBoundParameters.ContainsKey("GemmaModel")) { $m = Get-ManifestPath "eyes" "gguf_path";  if ($m) { $GemmaModel = $m } }
 if (-not $PSBoundParameters.ContainsKey("GemmaMmproj")) { $m = Get-ManifestPath "eyes" "mmproj_path"; if ($m) { $GemmaMmproj = $m } }
 if (-not $PSBoundParameters.ContainsKey("BrainModel")) { $m = Get-ManifestPath "brain" "gguf_path"; if ($m) { $BrainModel = $m } }
+
+$BaseModelPath = $Model
+$BaseGemmaModelPath = $GemmaModel
+function Resolve-PromotedGguf([string]$Role, [string]$BasePath) {
+    if ($RollbackAdapters -or -not $UsePromotedAdapters) { return $BasePath }
+    if (-not (Test-Path $PromotedGgufDir)) { return $BasePath }
+    $pat = if ($Role -eq "coder") { "*qwen*forge*.gguf" } elseif ($Role -eq "eyes") { "*gemma*inspector*.gguf" } else { "*.gguf" }
+    $hit = Get-ChildItem -Path $PromotedGgufDir -Filter $pat -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($hit) {
+        Write-Host "Promoted GGUF selected for ${Role}: $($hit.FullName)"
+        return $hit.FullName
+    }
+    return $BasePath
+}
+if ($UsePromotedAdapters -and -not $RollbackAdapters) {
+    $Model = Resolve-PromotedGguf "coder" $BaseModelPath
+    $GemmaModel = Resolve-PromotedGguf "eyes" $BaseGemmaModelPath
+} elseif ($RollbackAdapters) {
+    Write-Host "RollbackAdapters active: forcing base GGUF weights ($BaseModelPath / $BaseGemmaModelPath)"
+}
 $exe    = Join-Path $RuntimeDir "llama-server.exe"
 $logDir = Join-Path $PSScriptRoot "logs"
 $modeFile = if ($env:MULE_MODE_FILE) { $env:MULE_MODE_FILE } else { Join-Path $HOME ".mule\mode.json" }
@@ -161,8 +184,19 @@ function Start-Node([string]$Name, [string]$ModelPath, [int]$NodePort, [int]$Ctx
         -WindowStyle Hidden -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while (-not (Test-Health $NodePort)) {
-        if ($proc.HasExited) { throw "$Name exited early (code $($proc.ExitCode)). See $errLog" }
-        if ((Get-Date) -gt $deadline) { throw "$Name timed out after ${TimeoutSec}s on :$NodePort. See $errLog" }
+        if ($proc.HasExited -or (Get-Date) -gt $deadline) {
+            if ($UsePromotedAdapters -and -not $RollbackAdapters) {
+                $fallback = if ($Name -match "gemma|eyes") { $BaseGemmaModelPath } else { $BaseModelPath }
+                if ($fallback -and $fallback -ne $ModelPath -and (Test-Path $fallback)) {
+                    Write-Warning "$Name promoted GGUF failed health check; falling back to base GGUF $fallback"
+                    if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+                    Start-Node -Name $Name -ModelPath $fallback -NodePort $NodePort -Ctx $Ctx -Ngl $Ngl -MmprojPath $MmprojPath -ExtraArgs $ExtraArgs
+                    return
+                }
+            }
+            if ($proc.HasExited) { throw "$Name exited early (code $($proc.ExitCode)). See $errLog" }
+            throw "$Name timed out after ${TimeoutSec}s on :$NodePort. See $errLog"
+        }
         Start-Sleep -Seconds 2
     }
     $hit = Select-String -Path $errLog, $outLog -Pattern "offloaded (\d+)/(\d+) layers to GPU" -ErrorAction SilentlyContinue |
