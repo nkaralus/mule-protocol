@@ -190,3 +190,28 @@ def test_revision_splitting_anti_reward_hacking_dedup_and_replay(tmp_path: Path)
     sft_row = json.loads(Path(exp["sft_path"]).read_text(encoding="utf-8").splitlines()[0])
     assert "<thought>" in sft_row["gemma_messages"][-1]["content"]
     assert "<|im_start|>system" in sft_row["qwen_chatml"]
+
+
+def test_promote_refuses_empty_chosen_patch(tmp_path: Path) -> None:
+    import pytest
+
+    db_path = tmp_path / "rag2.sqlite"
+    conn = ensure_rag2_db(db_path)
+    try:
+        smelt._dedup_or_insert_bloom(conn, {
+            "id": "bloom-empty-chosen", "session_id": "s", "ai_family": "t", "repo_path": "",
+            "tool_name": "model_validate", "error_code": "POSE_FUZZ_FAIL", "rejected_args_json": "{}",
+            "error_detail": "x", "chosen_args_json": "{}", "working_json_or_code": "",
+            "root_cause_rule": "- NEVER ship unposed rigs", "source": "t", "ingot_type": "dpo_single",
+            "base_revision": 0, "scene_sha256": "", "model_fingerprint": "", "trajectory_steps_json": "[]",
+        })
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(ValueError, match="CHOSEN patch is empty"):
+        smelt.promote_bloom_to_pure_steel("bloom-empty-chosen", db_path=db_path)
+    conn = ensure_rag2_db(db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM pure_steel").fetchone()[0] == 0
+    finally:
+        conn.close()

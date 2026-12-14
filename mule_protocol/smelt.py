@@ -488,6 +488,17 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")[:48] or "ingot"
 
 
+def _chosen_patch_present(ch_json: Any) -> bool:
+    """True only when the CHOSEN patch parses to a non-empty value."""
+    if ch_json is None:
+        return False
+    try:
+        val = json.loads(ch_json) if isinstance(ch_json, str) else ch_json
+    except (TypeError, ValueError):
+        return False
+    return bool(val)
+
+
 def promote_bloom_to_pure_steel(
     bloom_id: str,
     *,
@@ -507,6 +518,9 @@ def promote_bloom_to_pure_steel(
         if not row:
             raise ValueError(f"bloom_steel ingot not found: {bloom_id}")
         bid, tool, ecode, rej_json, edetail, ch_json, working, rule, freq = row
+        # Fail-closed: a bloom with no CHOSEN patch (empty / {} / null) has no verified fix and must never become Pure Steel.
+        if not _chosen_patch_present(ch_json):
+            raise ValueError(f"refusing to promote {bloom_id}: CHOSEN patch is empty ({{}}); no verified fix")
         pure_id = f"pure-{_sha16(bid)}"
         title = f"Pure Steel Guard: {tool} ({ecode or 'RULE'})"
         sop_rule = rule if rule.upper().startswith("- NEVER") else f"- NEVER {rule.lstrip('- ').strip()}"
