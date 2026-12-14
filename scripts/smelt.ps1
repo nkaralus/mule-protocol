@@ -16,8 +16,6 @@
   Train / eval / export only Stage A (Qwen). Implied automatically while data/active_models.json has gemma_inspector.promoted = true (see -ForceStageB).
 .PARAMETER ForceStageB
   Run Stage B (gemma4-inspector-v1 train / eval / -prev snapshot / GGUF export) even though the promoted Gemma inspector would otherwise be protected. -SkipStageB still wins.
-.PARAMETER TrainGRPO
-  Round 4 RLVR (Stage A only, no Stage B): snapshot a promoted data/qwen-forge-v1 to data/qwen-forge-v1-prev, run mule_protocol.train_grpo (trl GRPOTrainer scored by reward_rlvr.verifiable_reward, holdout ids excluded), eval_adapter against -prev / base_model, export Q4_K_M GGUF when promoted, re-index RAG 2. Mutually exclusive with -TrainQLoRA, -Round2, -EvalOnly.
 .PARAMETER Round2
   Round 2 curriculum (implies -TrainQLoRA; mutually exclusive with -EvalOnly): export_bench (counterfactuals preserved) -> mutate_spatial --engine bedrock --render-som --crop-to-locus -> export_bench --round2-mix, then Stage A's DPO phases train on data/pure_steel_round2_mix.jsonl (L1_SYNTAX rows at beta 0.1, the rest at beta 0.2). max_grad_norm = 0.5 in every trainer.
 .PARAMETER EvalOnly
@@ -41,7 +39,6 @@ param(
     [string]$VisionModel = "unsloth/gemma-4-E2B-it-unsloth-bnb-4bit",
     [switch]$SkipStageB,
     [switch]$ForceStageB,
-    [switch]$TrainGRPO,
     [switch]$ForceExportGguf,
     [switch]$EvalOnly,
     [switch]$Round2,
@@ -51,8 +48,6 @@ param(
 $ErrorActionPreference = "Stop"
 if ($Round2 -and $EvalOnly) { throw "-Round2 and -EvalOnly are mutually exclusive (Round2 trains, EvalOnly never does)." }
 if ($Round2) { $TrainQLoRA = $true }  # Round 2 is a training run
-if ($TrainGRPO -and ($TrainQLoRA -or $EvalOnly)) { throw "-TrainGRPO is its own stage; do not combine it with -TrainQLoRA / -Round2 / -EvalOnly." }
-if ($TrainGRPO) { $SkipStageB = $true }  # GRPO only touches the Qwen adapter
 # Protect a promoted Stage B: skip its train / eval / -prev snapshot / GGUF export unless -ForceStageB.
 $StageBPromoted = $false
 $ActiveRegistry = Join-Path (Split-Path -Parent $PSScriptRoot) "data\active_models.json"
@@ -68,7 +63,7 @@ if (-not (Test-Path $PyExe)) {
 }
 # Training / eval interpreter: dedicated CUDA + Unsloth venv (torch cu128, unsloth, trl, datasets, peft, bitsandbytes).
 $TrainPy = Join-Path $RepoRoot ".venv-train\Scripts\python.exe"
-if (($TrainQLoRA -or $EvalOnly -or $TrainGRPO) -and -not (Test-Path $TrainPy)) {
+if (($TrainQLoRA -or $EvalOnly) -and -not (Test-Path $TrainPy)) {
     throw "Training venv missing: $TrainPy (create it with CUDA torch + unsloth + trl + datasets)"
 }
 
@@ -185,45 +180,6 @@ try {
         & $PyExe tools/index_rag2_topology.py
         Write-Host "[EvalOnly] done. Stage A promoted=$stageAApproved, Stage B promoted=$stageBApproved. Scorecard: adapter_eval_telemetry in data/system_topology_rag.sqlite." -ForegroundColor Green
         return  # the finally block below restarts RAG 2 and prints free disk
-    }
-
-    if ($TrainGRPO) {
-        Assert-FreeSpace "TrainGRPO start"
-        $qwenAdapter = "data/qwen-forge-v1"
-        if (-not (Test-Path (Join-Path $RepoRoot "$qwenAdapter\adapter_model.safetensors"))) { throw "TrainGRPO: base QLoRA adapter missing: $qwenAdapter\adapter_model.safetensors (run -TrainQLoRA first)" }
-        $env:PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True"; $env:TOKENIZERS_PARALLELISM = "false"; $env:PYTHONUNBUFFERED = "1"
-        function Wait-GrpoGpuIdle([int]$BelowMiB = 1500) {
-            for ($i = 0; $i -lt 30; $i++) {
-                $used = [int](& nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
-                if ($used -lt $BelowMiB) { return }
-                Start-Sleep -Seconds 2
-            }
-        }
-        Save-PrevSnapshot "qwen" $qwenAdapter
-        Wait-GrpoGpuIdle
-        Write-Host "[GRPO] RLVR on $qwenAdapter (num_generations=4, beta=0.04, lr=5e-6, holdout ids excluded)..." -ForegroundColor Yellow
-        $grpoArgs = @("-m", "mule_protocol.train_grpo", "--adapter", $qwenAdapter)
-        if ($MaxSteps -gt 0) { $grpoArgs += @("--max-steps", "$MaxSteps") }
-        & $TrainPy @grpoArgs
-        if ($LASTEXITCODE -ne 0) { throw "train_grpo failed ($LASTEXITCODE); $qwenAdapter-prev (if any) still holds the previous promoted adapter." }
-        Wait-GrpoGpuIdle
-        Write-Host "[GRPO] eval_adapter.py against -prev / base_model (holdout + canary)..." -ForegroundColor Cyan
-        & $TrainPy -m mule_protocol.eval_adapter --prod current_prod_adapter --cand $qwenAdapter
-        $evalG = $LASTEXITCODE
-        if ($evalG -notin 0, 2) { throw "eval_adapter crashed after GRPO ($evalG)" }
-        $grpoApproved = ($evalG -eq 0)
-        Wait-GrpoGpuIdle
-        if ($ExportGguf -and ($grpoApproved -or $ForceExportGguf) -and $MaxSteps -le 0) {
-            New-Item -ItemType Directory -Force (Join-Path $RepoRoot "models\gguf") | Out-Null
-            Assert-FreeSpace "before GGUF export (GRPO)"
-            & $TrainPy scripts/export_gguf.py text $qwenAdapter "models/gguf/qwen-forge-v1" "Q4_K_M"
-            if ($LASTEXITCODE -ne 0) { Write-Warning "GGUF export failed ($LASTEXITCODE); adapter is intact." }
-            else { Set-ActiveModel "qwen" $qwenAdapter "models/gguf/qwen-forge-v1" $grpoApproved }
-        } else { Write-Host "[GGUF] skipping: GRPO adapter not promoted (use -ForceExportGguf)." -ForegroundColor DarkYellow }
-        Write-Host "[Forge Mode] Re-indexing RAG 2..." -ForegroundColor Green
-        & $PyExe tools/index_rag2_topology.py
-        Write-Host "[GRPO] done. Stage A promoted=$grpoApproved. Scorecard: adapter_eval_telemetry in data/system_topology_rag.sqlite." -ForegroundColor Green
-        return  # the finally block restarts RAG 2 (:8768) and prints free disk
     }
 
     Write-Host "[Smelt Mode] Running Tier 2 Smelter + Offline Replay Crucible..." -ForegroundColor Cyan
