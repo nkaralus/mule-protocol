@@ -46,7 +46,8 @@ def test_branch_policy_4_quadrants_and_organic_weight(tmp_path: Path) -> None:
         branch_report.record_branch_event(tool_branch="b_q1", pass_at_1=0.95, gbnf_forced_token_rate=0.05, db_path=db_path)
     for _ in range(9):  # 9 samples stays in probation
         branch_report.record_branch_event(tool_branch="b_young", pass_at_1=0.99, gbnf_forced_token_rate=0.01, db_path=db_path)
-    branch_report.record_branch_event(tool_branch="b_q2", pass_at_1=0.90, gbnf_forced_token_rate=0.30, db_path=db_path)
+    for _ in range(10):  # local_caged also needs >= 10 samples
+        branch_report.record_branch_event(tool_branch="b_q2", pass_at_1=0.90, gbnf_forced_token_rate=0.30, db_path=db_path)
     branch_report.record_branch_event(tool_branch="b_q3", pass_at_1=0.50, gbnf_forced_token_rate=0.05, db_path=db_path)
     branch_report.record_branch_event(tool_branch="b_q4", pass_at_1=0.40, gbnf_forced_token_rate=0.40, db_path=db_path)
 
@@ -60,14 +61,14 @@ def test_branch_policy_4_quadrants_and_organic_weight(tmp_path: Path) -> None:
     assert len(pol["alerts"]) == 1
     assert out_p.is_file()
 
-    # Verify 1.5x organic priority weight & 1.5x local_caged weight
+    # Verify 1.5x organic priority weight & 2.0x local_caged weight
     w = export_bench.compute_curriculum_weight(
         "L3_VISUAL",
         source="production_addon_harvest",
         tool_branch="b_q2",
         caged_branches=set(pol["caged_branches"]),
     )
-    assert w == round(4.0 * 1.5 * 1.5, 4)
+    assert w == round(4.0 * 1.5 * 2.0, 4)
 
 
 def test_local_locked_requires_min_samples() -> None:

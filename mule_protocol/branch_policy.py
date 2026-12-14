@@ -16,6 +16,7 @@ from bridge.rag2_store import RAG2_DB_PATH, ensure_rag2_db  # noqa: E402
 
 
 MIN_SAMPLES_FOR_LOCK = 10
+CAGED_WEIGHT = 2.0  # Round 2 sampling weight for Q2 local_caged branches (consumed by export_bench)
 
 
 def classify_quadrant(pass_at_1: float, forced_rate: float, sample_count: Optional[int] = None) -> Dict[str, Any]:
@@ -33,12 +34,34 @@ def classify_quadrant(pass_at_1: float, forced_rate: float, sample_count: Option
             }
         return {"quadrant": "Q1", "mode": "local_locked", "rung": 1, "weight_multiplier": 1.0}
     if pass_at_1 >= 0.85 and forced_rate > 0.15:
-        return {"quadrant": "Q2", "mode": "local_caged", "rung": 1, "weight_multiplier": 1.5, "tighten_clamps": True}
+        if sample_count is not None and sample_count < MIN_SAMPLES_FOR_LOCK:  # too few runs to call it caged
+            return {
+                "quadrant": "Q2", "mode": "probation", "rung": 1, "weight_multiplier": 1.0,
+                "min_samples": MIN_SAMPLES_FOR_LOCK, "sample_count": int(sample_count),
+            }
+        return {"quadrant": "Q2", "mode": "local_caged", "rung": 1, "weight_multiplier": CAGED_WEIGHT, "tighten_clamps": True}
     if pass_at_1 < 0.65 and forced_rate <= 0.15:
         return {"quadrant": "Q3", "mode": "rung2_escalate", "rung": 2, "weight_multiplier": 1.25, "boost_counterfactual": True}
     if pass_at_1 < 0.65 and forced_rate > 0.15:
         return {"quadrant": "Q4", "mode": "missing_jig", "rung": 2, "weight_multiplier": 1.5, "alert": "MISSING_JIG_ALERT"}
     return {"quadrant": "MID", "mode": "hybrid", "rung": 1, "weight_multiplier": 1.0}
+
+
+def load_caged_keys(routing_path: Optional[Path] = None) -> set:
+    """Branch keys currently classified Q2 local_caged (pass_at_1 >= 0.85, forced rate > 0.15, >= 10 samples).
+
+    Reads data/branch_routing.json (or `routing_path`). Re-derives from `routing` entries when present so a stale
+    `caged_branches` list can never outvote the per-branch policy. Missing / unreadable file -> empty set.
+    """
+    p = routing_path or (REPO_ROOT / "data" / "branch_routing.json")
+    try:
+        doc = json.loads(Path(p).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    routing = doc.get("routing")
+    if isinstance(routing, dict) and routing:
+        return {b for b, pol in routing.items() if isinstance(pol, dict) and pol.get("mode") == "local_caged"}
+    return {str(b) for b in (doc.get("caged_branches") or [])}
 
 
 def compile_branch_policy(

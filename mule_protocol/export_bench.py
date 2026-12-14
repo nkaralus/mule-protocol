@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -20,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
 from bridge.rag2_store import RAG2_DB_PATH, ensure_rag2_db  # noqa: E402
 from mule import load_spec  # noqa: E402
 from mule.prompt import build_messages  # noqa: E402
+from mule_protocol.branch_policy import CAGED_WEIGHT, load_caged_keys  # noqa: E402
 from mule_protocol.eval_adapter import latest_spatial_multipliers  # noqa: E402
 from mule_protocol.ticket import UNIFIED_SPATIAL_CODES, map_spatial_fault_code  # noqa: E402
 
@@ -34,6 +36,11 @@ LAYER_WEIGHTS = {
 DPO_BETA_SYNTAX = 0.1
 DPO_BETA_GATES = 0.2
 L1_MAX_SHARE = 0.15
+FLAGSHIP_WEIGHT = 2.0  # verified PURE_STEEL recoveries from the flagship add-on (Flagship #4 multi-bone rig fixes)
+FLAGSHIP_REPO_MARKERS = ("air-ship-mincraft-addon",)
+MAX_CURRICULUM_WEIGHT = 16.0  # ceiling on the product of layer x family x organic x caged x flagship x spatial
+ROUND2_REAL_SHARE = 0.6  # Round 2 mix: 60% real PURE_STEEL / 40% counterfactual_mutator
+MAX_CANARY_DRIFT = 0.015
 
 
 def infer_layer(error_code: str, gate: str = "") -> str:
@@ -58,6 +65,7 @@ def compute_curriculum_weight(
     tool_branch: str = "",
     caged_branches: Optional[set] = None,
     spatial_multipliers: Optional[Dict[str, float]] = None,
+    flagship: bool = False,
 ) -> float:
     w = LAYER_WEIGHTS.get(layer, 2.5)
     if builder_ai_family and inspector_ai_family and builder_ai_family != inspector_ai_family:
@@ -67,12 +75,57 @@ def compute_curriculum_weight(
     if source in ("production_addon_harvest", "organic"):
         w *= 1.5
     if caged_branches and tool_branch in caged_branches:
-        w *= 1.5
+        w *= CAGED_WEIGHT
+    if flagship:
+        w *= FLAGSHIP_WEIGHT
     if spatial_multipliers and error_code:
         scode = map_spatial_fault_code(error_code)
         if scode in UNIFIED_SPATIAL_CODES:
             w *= float(spatial_multipliers.get(scode, 1.0))
-    return round(w, 4)
+    return round(min(w, MAX_CURRICULUM_WEIGHT), 4)
+
+
+def is_flagship_repo(repo_path: str) -> bool:
+    rp = (repo_path or "").replace("\\", "/").lower()
+    return any(m in rp for m in FLAGSHIP_REPO_MARKERS)
+
+
+def latest_canary_delta(db_path: Path) -> Optional[float]:
+    """cand - prod canary Pass@1 of the newest adapter_eval_telemetry row (None = never measured)."""
+    conn = ensure_rag2_db(db_path)
+    try:
+        row = conn.execute("SELECT canary_delta FROM adapter_eval_telemetry ORDER BY id DESC LIMIT 1").fetchone()
+    finally:
+        conn.close()
+    return float(row[0]) if row and row[0] is not None else None
+
+
+def build_round2_mix(
+    real: List[Dict[str, Any]],
+    counterfactual: List[Dict[str, Any]],
+    *,
+    real_share: float = ROUND2_REAL_SHARE,
+    seed: int = 20261214,
+) -> List[Dict[str, Any]]:
+    """Exact real_share / (1 - real_share) mix. The scarcer pool is used whole, the larger one is trimmed by
+    highest curriculum_weight first (ties broken by a seeded shuffle, so the result is deterministic)."""
+    def _rank(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        items = sorted(items, key=lambda r: str(r.get("id")))
+        random.Random(seed).shuffle(items)
+        return sorted(items, key=lambda r: -float(r.get("curriculum_weight", 1.0)))
+
+    real_r, cf_r = _rank(real), _rank(counterfactual)
+    if not real_r or not cf_r:
+        return []
+    ratio = (1.0 - real_share) / real_share  # counterfactual per real record
+    n_real = min(len(real_r), int(len(cf_r) / ratio + 1e-9))
+    n_cf = int(round(n_real * ratio))
+    n_cf = min(n_cf, len(cf_r))
+    if n_real < 1 or n_cf < 1:
+        return []
+    out = [dict(r, mix_source="real_pure_steel") for r in real_r[:n_real]]
+    out += [dict(r, mix_source="counterfactual_mutator") for r in cf_r[:n_cf]]
+    return out
 
 
 def _format_qwen_chatml(messages: List[Dict[str, str]]) -> str:
@@ -96,8 +149,17 @@ def export_all(
     out_dir: Optional[Path] = None,
     *,
     include_thought: bool = False,
+    routing_path: Optional[Path] = None,
+    round2_mix: bool = False,
+    real_share: float = ROUND2_REAL_SHARE,
 ) -> Dict[str, Any]:
-    """Export curriculum-weighted SFT and two-tier DPO datasets."""
+    """Export curriculum-weighted SFT and two-tier DPO datasets.
+
+    Q2 local_caged branches get CAGED_WEIGHT (2.0x) and flagship (air-ship-mincraft-addon) PURE_STEEL gets
+    FLAGSHIP_WEIGHT (2.0x), both multiplicative and capped at MAX_CURRICULUM_WEIGHT. The flagship boost is withheld
+    while the newest adapter_eval_telemetry canary_delta is below -1.5% (canary drift veto).
+    With round2_mix, also writes pure_steel_round2_mix.jsonl (60% real / 40% counterfactual_mutator pairs).
+    """
     odir = Path(out_dir) if out_dir is not None else (REPO_ROOT / "data")
     odir.mkdir(parents=True, exist_ok=True)
     sft_path = odir / "pure_steel_sft.jsonl"
@@ -111,7 +173,7 @@ def export_all(
             """SELECT p.id, p.tool_name, p.error_code, p.title, p.root_cause_rule,
                       p.rejected_args_json, p.chosen_args_json, p.working_json_or_code, p.gate, p.fix_formula,
                       COALESCE(b.ai_family, ''), COALESCE(b.builder_ai_family, ''), COALESCE(b.inspector_ai_family, ''),
-                      COALESCE(b.source, '')
+                      COALESCE(b.source, ''), COALESCE(b.repo_path, '')
                FROM pure_steel p
                LEFT JOIN bloom_steel b ON b.id = p.bloom_id
                ORDER BY p.frequency_count DESC, p.promoted_at DESC"""
@@ -127,21 +189,28 @@ def export_all(
 
     spec = load_spec()
     spatial_mults = latest_spatial_multipliers(db_path)
-    caged_branches: set = set()
-    routing_p = REPO_ROOT / "data" / "branch_routing.json"
-    if routing_p.is_file():
-        try:
-            caged_branches = set(json.loads(routing_p.read_text(encoding="utf-8")).get("caged_branches") or [])
-        except Exception:
-            pass
+    caged_branches: set = load_caged_keys(Path(routing_path) if routing_path else None)
+    canary = latest_canary_delta(db_path)
+    flagship_vetoed = canary is not None and canary < -MAX_CANARY_DRIFT
 
     sft_records: List[Dict[str, Any]] = []
-    for pid, tool, ecode, title, rule, rej_json, ch_json, working, gate, fix_formula, afam, bfam, ifam, src in pure_rows:
+    flagship_ids = {r[0] for r in pure_rows if is_flagship_repo(r[14]) and not flagship_vetoed}
+    flagship_ids_all = {r[0] for r in pure_rows if is_flagship_repo(r[14])}
+
+    def _tags(rid: str, tool: str) -> Dict[str, float]:
+        tags: Dict[str, float] = {}
+        if tool in caged_branches:
+            tags["q2_local_caged"] = CAGED_WEIGHT
+        if rid in flagship_ids:
+            tags["flagship"] = FLAGSHIP_WEIGHT
+        return tags
+
+    for pid, tool, ecode, title, rule, rej_json, ch_json, working, gate, fix_formula, afam, bfam, ifam, src, _repo in pure_rows:
         layer = infer_layer(ecode, gate)
         weight = compute_curriculum_weight(
             layer, ai_family=afam, builder_ai_family=bfam, inspector_ai_family=ifam,
             error_code=ecode, source=src, tool_branch=tool, caged_branches=caged_branches,
-            spatial_multipliers=spatial_mults,
+            spatial_multipliers=spatial_mults, flagship=pid in flagship_ids,
         )
         intent = f"{tool}: {fix_formula or rule}"[:480]
         gemma_msgs = build_messages(
@@ -163,6 +232,7 @@ def export_all(
             "gate": gate,
             "layer": layer,
             "curriculum_weight": weight,
+            "weight_tags": _tags(pid, tool),
             "gemma_messages": gemma_msgs + [{"role": "assistant", "content": assistant_text}],
             "qwen_chatml": _format_qwen_chatml(qwen_msgs + [{"role": "assistant", "content": assistant_text}]),
             "chosen": answer,
@@ -183,7 +253,7 @@ def export_all(
         weight = compute_curriculum_weight(
             layer, ai_family=afam, builder_ai_family=bfam, inspector_ai_family=ifam,
             error_code=ecode, source=src, tool_branch=tool, caged_branches=caged_branches,
-            spatial_multipliers=spatial_mults,
+            spatial_multipliers=spatial_mults, flagship=rid in flagship_ids,
         )
         prompt_msgs = build_messages(
             f"Fix {tool} ({ecode or 'GATE'}): {rule}"[:480],
@@ -201,6 +271,7 @@ def export_all(
             "error_code": ecode,
             "layer": layer,
             "curriculum_weight": weight,
+            "weight_tags": _tags(rid, tool),
             "dpo_beta": DPO_BETA_SYNTAX if is_syn else DPO_BETA_GATES,
         }
         if is_syn:
@@ -208,7 +279,7 @@ def export_all(
         else:
             gate_records.append(rec)
 
-    for pid, tool, ecode, _, rule, rej, ch, working, _, _, afam, bfam, ifam, src in pure_rows:
+    for pid, tool, ecode, _, rule, rej, ch, working, _, _, afam, bfam, ifam, src, _repo in pure_rows:
         _add_dpo(pid, tool, ecode, rule, rej, ch if (ch and ch != "{}") else working, afam, bfam, ifam, src)
     for bid, tool, ecode, rule, rej, ch, afam, bfam, ifam, src in bloom_dpo_rows:
         _add_dpo(bid, tool, ecode, rule, rej, ch, afam, bfam, ifam, src)
@@ -216,6 +287,20 @@ def export_all(
     def _write_jsonl(p: Path, items: List[Dict[str, Any]]) -> None:
         lines = [json.dumps(x, ensure_ascii=False) for x in items]
         p.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8", newline="\n")
+
+    # Counterfactual pool for the Round 2 mix: read BEFORE the gates file is rewritten below.
+    cf_pool: List[Dict[str, Any]] = []
+    if round2_mix and dpo_gate_path.is_file():
+        for ln in dpo_gate_path.read_text(encoding="utf-8").splitlines():
+            try:
+                rec = json.loads(ln) if ln.strip() else None
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict) and rec.get("source") == "counterfactual_mutator":
+                scode = map_spatial_fault_code(str(rec.get("error_code") or ""))
+                # 1.0 + 2.0 * miss_rate (latest adapter_eval_telemetry), replacing the mutator's 0.85x discount
+                rec["curriculum_weight"] = round(float(spatial_mults.get(scode, 1.0)), 4)
+                cf_pool.append(rec)
 
     # Export 2x2 SoM Visual Defect Dataset for Gemma 4 (pure_steel_vision_sft.jsonl)
     vision_path = odir / "pure_steel_vision_sft.jsonl"
@@ -281,8 +366,25 @@ def export_all(
         newline="\n",
     )
 
+    mix_info: Dict[str, Any] = {}
+    if round2_mix:
+        mix = build_round2_mix(syntax_records + gate_records, cf_pool, real_share=real_share)
+        mix_path = odir / "pure_steel_round2_mix.jsonl"
+        _write_jsonl(mix_path, mix)
+        n_real = sum(1 for r in mix if r["mix_source"] == "real_pure_steel")
+        mix_info = {
+            "round2_mix_path": str(mix_path), "round2_mix_count": len(mix), "round2_real_count": n_real,
+            "round2_counterfactual_count": len(mix) - n_real,
+            "round2_real_share": round(n_real / len(mix), 4) if mix else 0.0,
+            "counterfactual_pool": len(cf_pool),
+        }
+
     return {
         "ok": True,
+        "canary_delta": canary,
+        "flagship_boost_vetoed": bool(flagship_vetoed and flagship_ids_all),
+        "flagship_records": len(flagship_ids),
+        **mix_info,
         "sft_path": str(sft_path),
         "dpo_syntax_path": str(dpo_syn_path),
         "dpo_gates_path": str(dpo_gate_path),
@@ -300,12 +402,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--db", default="", help="Override system_topology_rag.sqlite path.")
     parser.add_argument("--out-dir", default="", help="Override output directory.")
     parser.add_argument("--include-thought", action="store_true", help="Include <thought> reflections in SFT output.")
+    parser.add_argument("--routing", default="", help="Override branch_routing.json (Q2 local_caged keys).")
+    parser.add_argument("--round2-mix", action="store_true",
+                        help="Also write pure_steel_round2_mix.jsonl: 60%% real PURE_STEEL / 40%% counterfactual_mutator.")
+    parser.add_argument("--real-share", type=float, default=ROUND2_REAL_SHARE, help="Real share of the Round 2 mix.")
     args = parser.parse_args(argv)
 
     res = export_all(
         db_path=Path(args.db) if args.db else RAG2_DB_PATH,
         out_dir=Path(args.out_dir) if args.out_dir else None,
         include_thought=args.include_thought,
+        routing_path=Path(args.routing) if args.routing else None,
+        round2_mix=args.round2_mix,
+        real_share=args.real_share,
     )
     print(json.dumps(res, indent=2))
     return 0
