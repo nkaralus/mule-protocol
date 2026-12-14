@@ -207,6 +207,7 @@ def ensure_rag2_db(db_path: Path = RAG2_DB_PATH) -> sqlite3.Connection:
         "gbnf_forced_token_rate": "REAL NOT NULL DEFAULT 0.0",
     })
     _ensure_columns(conn, "adapter_eval_telemetry", {
+        "raw_mule_pass_rate": "REAL",  # share of structured completions MuleValidator accepts RAW (no think/fence stripping); NULL = not measured
         "canary_delta": "REAL",  # cand - prod canary_bench Pass@1; NULL = not measured (temper_schema gate: < -0.015 blocks)
         "gbnf_forced_token_rate": "REAL NOT NULL DEFAULT 0.0",
         "layer_scores_json": "TEXT NOT NULL DEFAULT '{}'",

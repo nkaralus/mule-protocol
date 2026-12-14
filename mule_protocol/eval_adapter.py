@@ -152,6 +152,7 @@ def record_eval_telemetry(
     defect_code_accuracy: float = -1.0,
     entity_or_bone_accuracy: float = -1.0,
     canary_delta: Optional[float] = None,
+    raw_mule_pass_rate: Optional[float] = None,
 ) -> None:
     conn = ensure_rag2_db(db_path)
     try:
@@ -191,6 +192,9 @@ def record_eval_telemetry(
         if canary_delta is not None:
             conn.execute("UPDATE adapter_eval_telemetry SET canary_delta = ? WHERE id = last_insert_rowid()",
                          (float(canary_delta),))
+        if raw_mule_pass_rate is not None:
+            conn.execute("UPDATE adapter_eval_telemetry SET raw_mule_pass_rate = ? WHERE id = last_insert_rowid()",
+                         (float(raw_mule_pass_rate),))
         conn.commit()
     finally:
         conn.close()
@@ -228,6 +232,7 @@ def run_eval(
     predict_fn: Optional[Callable[[str, Dict[str, Any]], bool]] = None,
     forced_rate_fn: Optional[Callable[[], float]] = None,
     eval_mode: str = "mock",
+    raw_rate_fn: Optional[Callable[[], Optional[float]]] = None,
 ) -> Dict[str, Any]:
     hpath = holdout_path or (REPO_ROOT / "data" / "eval_holdout.jsonl")
     spath = sft_path or (REPO_ROOT / "data" / "pure_steel_sft.jsonl")
@@ -249,6 +254,7 @@ def run_eval(
     cand_scores = {k: v for k, v in cand_full.items() if k != "spatial"}
     verdict = evaluate_gate(prod_scores, cand_scores, prod_canary=prod_canary, cand_canary=cand_canary)
     forced_rate = float(forced_rate_fn()) if forced_rate_fn is not None else 0.0
+    raw_rate = raw_rate_fn() if raw_rate_fn is not None else None
     record_eval_telemetry(
         prod_adapter=prod_adapter,
         cand_adapter=cand_adapter,
@@ -261,9 +267,14 @@ def run_eval(
         layer_scores=cand_scores,
         eval_mode=eval_mode,
         canary_delta=(round(cand_canary - prod_canary, 6) if prod_canary is not None and cand_canary is not None else None),
+        raw_mule_pass_rate=raw_rate,
     )
     return {
         "eval_mode": eval_mode,
+        "functional_pass_at_1": verdict["cand_overall"],
+        "raw_mule_pass_rate": raw_rate,
+        "raw_mule_pass_target": RAW_MULE_PASS_TARGET,
+        "raw_mule_pass_ok": (raw_rate >= RAW_MULE_PASS_TARGET) if raw_rate is not None else None,
         "gbnf_forced_token_rate": forced_rate,
         "canary_count": len(canary_rows),
         "prod_canary": prod_canary,
@@ -480,6 +491,17 @@ def _strict_json_object(text: str) -> Optional[Dict[str, Any]]:
     return obj if isinstance(obj, dict) else None
 
 
+RAW_MULE_PASS_TARGET = 0.90
+
+
+def raw_mule_pass(text: str, validator: Any) -> bool:
+    """MuleValidator on the RAW completion: no <think> / markdown-fence stripping, no balanced-{...} extraction."""
+    try:
+        return bool(validator.validate_raw(text or "")[0])
+    except Exception:
+        return False
+
+
 _THINK = re.compile(r"<think>.*?(?:</think>|\Z)", re.S | re.I)
 _SEMANTIC_KEYS = ("action", "op", "code", "tool", "trap_id", "target", "gate")
 _LOCUS_KEYS = ("entity_or_bone", "target_file", "node_ip")
@@ -535,9 +557,9 @@ def score_text_generation(row: Dict[str, Any], text: str, validator: Any = None)
     ref_text = str(row.get("chosen") or row.get("expected") or "")
     ref = _strict_json_object(ref_text)
     out_len = max(1, len(text))
-    if ref is None:  # free-text reference (canary style): normalized containment
+    if ref is None:  # free-text reference (canary style): normalized containment; no Mule block expected -> raw_mule_ok None
         ok = bool(ref_text) and ref_text.strip().lower() in _THINK.sub("", text).strip().lower()
-        return {"ok": ok, "valid_chars": out_len if ok else 0, "total_chars": out_len}
+        return {"ok": ok, "valid_chars": out_len if ok else 0, "total_chars": out_len, "raw_mule_ok": None}
     keys = list(ref.keys())
     valid = _valid_prefix_len(text, keys)  # strict-skeleton share, kept only for the gbnf_forced_token_rate metric
     obj = extract_json_object(text)
@@ -553,7 +575,8 @@ def score_text_generation(row: Dict[str, Any], text: str, validator: Any = None)
                 ok = bool(validator.validate_raw(json.dumps(obj, separators=(",", ":")))[0])
         except Exception:
             ok = False
-    return {"ok": bool(ok), "valid_chars": min(valid, out_len), "total_chars": out_len}
+    raw_ok = raw_mule_pass(text, validator) if validator is not None else None  # structured rows only
+    return {"ok": bool(ok), "valid_chars": min(valid, out_len), "total_chars": out_len, "raw_mule_ok": raw_ok}
 
 
 def _chatml_prompt(row: Dict[str, Any]) -> str:
@@ -590,6 +613,8 @@ class TextAdapterRunner:
         FastLanguageModel.for_inference(self.model)
         self.validator = MuleValidator()
         self._forced_chars = 0
+        self._raw_ok = 0
+        self._raw_n = 0
         self._total_chars = 0
         self.generations = 0
 
@@ -625,10 +650,16 @@ class TextAdapterRunner:
                 text = self._generate(prompt)
         res = score_text_generation(row, text, self.validator)
         if is_cand:
+            if res.get("raw_mule_ok") is not None:  # holdout / canary rows with a Mule-block reference
+                self._raw_n += 1
+                self._raw_ok += int(bool(res["raw_mule_ok"]))
             self.generations += 1
             self._total_chars += res["total_chars"]
             self._forced_chars += res["total_chars"] - res["valid_chars"]
         return res["ok"]
+
+    def raw_mule_pass_rate(self) -> Optional[float]:
+        return round(self._raw_ok / self._raw_n, 4) if self._raw_n else None
 
     def forced_rate(self) -> float:
         from mule.constrain import compute_gbnf_forced_token_rate
@@ -781,7 +812,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 3
         runner = TextAdapterRunner(args.cand, args.prod, max_new_tokens=args.max_new_tokens)
         try:
-            res = run_eval(**common, predict_fn=runner.predict, forced_rate_fn=runner.forced_rate, eval_mode="real")
+            res = run_eval(**common, predict_fn=runner.predict, forced_rate_fn=runner.forced_rate,
+                           raw_rate_fn=runner.raw_mule_pass_rate, eval_mode="real")
         finally:
             runner.close()
     print(json.dumps(res, indent=2))
