@@ -20,6 +20,7 @@ from mule_protocol.export_bench import export_all as export_bench_datasets  # no
 from mule_protocol.ticket import query_unfixed_issue_hunter_tickets  # noqa: E402
 from mule_protocol.smelt import (  # noqa: E402
     promote_bloom_to_pure_steel,
+    reject_bloom,
     query_refinery,
     refinery_summary,
     smelt_all,
@@ -169,6 +170,7 @@ async function loadRefinery() {
     row.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
         <div><b>${b.tool_name}</b> <span style="color:#f87171;">[${b.error_code || 'TRAP'}]</span> <span style="color:#38bdf8;font-size:12px;">[${b.ingot_type || 'dpo_single'} | freq=${b.frequency_count || 1}${b.replay_verified ? ' | REPLAY_OK' : ''}]</span> <span style="color:#94a3b8;font-size:12px;">(${b.id})</span></div>
         <button style="background:#16a34a;padding:4px 10px;font-size:12px;" onclick="forgePureSteel('${b.id}')">Forge Into Pure Steel</button>
+        <button style="background:#dc2626;padding:4px 10px;font-size:12px;" onclick="rejectBloom('${b.id}')">Reject</button>
       </div>
       <div class="meta" style="margin-top:4px;">Rule: ${b.root_cause_rule}</div>
       <pre style="margin-top:4px;">REJECTED: ${b.rejected_args}\nERROR: ${b.error_detail}\nCHOSEN: ${b.chosen_args}</pre>`;
@@ -186,6 +188,12 @@ async function forgePureSteel(bloomId) {
   const d = await res.json();
   document.getElementById('refineryStatus').textContent = d.ok ? `Forged ${d.pure_id} (SOP updated: ${d.sop_updated})` : `Error: ${d.error}`;
   await loadRefinery(); await loadManifest(); await doSearch();
+}
+async function rejectBloom(bloomId) {
+  const res = await fetch('/api/refinery/reject', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({bloom_id: bloomId})});
+  const d = await res.json();
+  document.getElementById('refineryStatus').textContent = d.ok ? `Rejected ${d.bloom_id} (${d.status})` : `Error: ${d.error}`;
+  await loadRefinery(); await loadManifest();
 }
 async function exportDataset() {
   const res = await fetch('/api/refinery/export', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
@@ -283,6 +291,11 @@ class Rag2Handler(BaseHTTPRequestHandler):
                 sop_path = BF2_ROOT / "SOP.md" if (BF2_ROOT / "SOP.md").is_file() else None
                 tests_dir = BF2_ROOT / "tests" if (BF2_ROOT / "tests").is_dir() else None
                 self._json(200, promote_bloom_to_pure_steel(bloom_id, sop_path=sop_path, tests_dir=tests_dir))
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+        elif self.path == "/api/refinery/reject":
+            try:
+                self._json(200, reject_bloom(str(payload.get("bloom_id") or payload.get("id") or ""), reason=str(payload.get("reason") or "")))
             except ValueError as exc:
                 self._json(400, {"ok": False, "error": str(exc)})
         elif self.path == "/api/refinery/export":

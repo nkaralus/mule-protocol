@@ -215,3 +215,25 @@ def test_promote_refuses_empty_chosen_patch(tmp_path: Path) -> None:
         assert conn.execute("SELECT COUNT(*) FROM pure_steel").fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_reject_bloom_marks_rejected_empty(tmp_path: Path) -> None:
+    import pytest
+
+    db_path = tmp_path / "rag2.sqlite"
+    conn = ensure_rag2_db(db_path)
+    try:
+        smelt._dedup_or_insert_bloom(conn, {
+            "id": "bloom-rej", "session_id": "s", "ai_family": "t", "repo_path": "",
+            "tool_name": "model_validate", "error_code": "SCALE_BOUND_FAIL", "rejected_args_json": "{}",
+            "error_detail": "x", "chosen_args_json": "{}", "working_json_or_code": "",
+            "root_cause_rule": "- NEVER x", "source": "t", "ingot_type": "dpo_single",
+            "base_revision": 0, "scene_sha256": "", "model_fingerprint": "", "trajectory_steps_json": "[]",
+        })
+        conn.commit()
+    finally:
+        conn.close()
+    assert smelt.reject_bloom("bloom-rej", db_path=db_path)["status"] == "rejected_empty"
+    assert smelt.refinery_summary(db_path=db_path)["pending_bloom"] == []
+    with pytest.raises(ValueError):
+        smelt.reject_bloom("bloom-rej", db_path=db_path)

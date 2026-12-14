@@ -499,6 +499,26 @@ def _chosen_patch_present(ch_json: Any) -> bool:
     return bool(val)
 
 
+def reject_bloom(bloom_id: str, *, db_path: Path = RAG2_DB_PATH, reason: str = "") -> Dict[str, Any]:
+    """Take a pending bloom_steel ingot out of the queue as slag without ever creating Pure Steel.
+
+    Ingots whose CHOSEN patch is empty get status 'rejected_empty'; any other pending ingot gets 'slag'.
+    """
+    conn = ensure_rag2_db(db_path)
+    try:
+        row = conn.execute("SELECT chosen_args_json, status FROM bloom_steel WHERE id = ?", (bloom_id,)).fetchone()
+        if not row:
+            raise ValueError(f"bloom_steel ingot not found: {bloom_id}")
+        if row[1] != "pending":
+            raise ValueError(f"bloom_steel ingot {bloom_id} is {row[1]}, not pending")
+        status = "slag" if _chosen_patch_present(row[0]) else "rejected_empty"
+        conn.execute("UPDATE bloom_steel SET status = ? WHERE id = ?", (status, bloom_id))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": True, "bloom_id": bloom_id, "status": status, "reason": reason}
+
+
 def promote_bloom_to_pure_steel(
     bloom_id: str,
     *,
