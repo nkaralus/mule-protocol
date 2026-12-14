@@ -121,6 +121,9 @@ def _verify_mutation_gate(model: Dict[str, Any], expected_code: str) -> Tuple[bo
     if expected_code == "VIEWPORT_BOUNDS_CLIP":
         if not rep.ok and ("uv" in err_blob or "bound" in err_blob or "exceeds" in err_blob):
             return True, rep.errors[0]
+        hit = geometry.inspect_viewport_bounds_clip(model)  # Subtype B has no geometry.validate error
+        if hit:
+            return True, f"{hit['subtype']}: {hit['message']}"
         return False, "no UV/bounds clip detected"
     if expected_code == "DETACHED_HIERARCHY":
         if not rep.ok and ("floating" in err_blob or "disconnected" in err_blob or "gap" in err_blob):
@@ -238,6 +241,62 @@ def _verify_mutation_gate(model: Dict[str, Any], expected_code: str) -> Tuple[bo
     return False, "unknown expected_code"
 
 
+def inject_viewport_bounds_clip(
+    model: Dict[str, Any], *, bone_index: int = 0, cube_index: int = 0,
+) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """VIEWPORT_BOUNDS_CLIP counterfactuals, both subtypes: [(subtype, tag, mutated_model), ...].
+
+    Subtype A, UV canvas overflow: the cube uv origin moves outward until uv[0] + size[0] > texture_width and/or
+    uv[1] + size[2] > texture_height (plus the legacy both-axes overflow).
+    Subtype B, render-box / scale clip: the cube origin is translated outward past visible_bounds_width/height, by 1.0x
+    and by 2.0x the overshoot. Needs visible_bounds_* in the description (skipped otherwise).
+    The caller still proves every mutation with MuleValidator + geometry.validate / inspect_viewport_bounds_clip.
+    """
+    geos = model.get("minecraft:geometry") or []
+    if not geos or not isinstance(geos[0], dict):
+        return []
+    desc = geos[0].get("description") or {}
+    tex_w = int(desc.get("texture_width") or 64)
+    tex_h = int(desc.get("texture_height") or 64)
+    try:
+        cube = geos[0]["bones"][bone_index]["cubes"][cube_index]
+        size = [float(v) for v in cube["size"]]
+    except (KeyError, IndexError, TypeError, ValueError):
+        return []
+    out: List[Tuple[str, str, Dict[str, Any]]] = []
+
+    def _mut() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        m = copy.deepcopy(model)
+        return m, m["minecraft:geometry"][0]["bones"][bone_index]["cubes"][cube_index]
+
+    for ov in UV_OVERFLOWS:  # A1: both axes (legacy tags kept)
+        m, c = _mut()
+        c["uv"] = [tex_w + ov, tex_h + ov]
+        out.append(("A", f"uv_overflow_{ov}", m))
+    for ov in (1, 4, 8):
+        m, c = _mut()  # A2: u axis only, uv[0] + size[0] > texture_width
+        c["uv"] = [int(tex_w - size[0]) + ov, int(c.get("uv", [0, 0])[1]) if isinstance(c.get("uv"), list) else 0]
+        out.append(("A", f"uv_u_overflow_{ov}", m))
+        m, c = _mut()  # A3: v axis only, uv[1] + size[2] > texture_height
+        c["uv"] = [int(c.get("uv", [0, 0])[0]) if isinstance(c.get("uv"), list) else 0, int(tex_h - size[2]) + ov]
+        out.append(("A", f"uv_v_overflow_{ov}", m))
+
+    vb_w, vb_h = desc.get("visible_bounds_width"), desc.get("visible_bounds_height")
+    vb_off = desc.get("visible_bounds_offset")
+    if isinstance(vb_w, (int, float)) and isinstance(vb_h, (int, float)) and vb_w > 0 and vb_h > 0:
+        ox, oy, oz = (float(v) for v in vb_off) if isinstance(vb_off, list) and len(vb_off) == 3 else (0.0, 0.0, 0.0)
+        max_x, max_y, max_z = ox * 16 + vb_w * 8.0, oy * 16 + vb_h * 8.0, oz * 16 + vb_w * 8.0
+        for scale in (1.0, 2.0):
+            push = 1.0 * scale  # overshoot beyond the box edge: 1 px at 1.0x, 2 px at 2.0x
+            for axis_name, axis, edge in (("x", 0, max_x), ("y", 1, max_y), ("z", 2, max_z)):
+                m, c = _mut()
+                origin = [float(v) for v in c["origin"]]
+                origin[axis] = edge + push  # the whole cube now sits outside the render box on this axis
+                c["origin"] = origin
+                out.append(("B", f"render_box_{axis_name}_{scale:.1f}x", m))
+    return out
+
+
 def generate_mutations_for_geo(
     model: Dict[str, Any],
     *,
@@ -292,14 +351,11 @@ def generate_mutations_for_geo(
             c1["origin"] = [float(o0[0]) + d, float(o0[1]), float(o0[2])]
             candidates.append(("COPLANAR_Z_FIGHT", f"coplanar_{d}", m))
 
-    # 3. VIEWPORT_BOUNDS_CLIP (shift UV origin past texture_width/texture_height)
+    # 3. VIEWPORT_BOUNDS_CLIP: Subtype A (UV canvas overflow) + Subtype B (render-box / scale clip)
     if cube_bones:
         b0_idx, _ = cube_bones[0]
-        for ov in UV_OVERFLOWS:
-            m = copy.deepcopy(model)
-            c0 = m["minecraft:geometry"][0]["bones"][b0_idx]["cubes"][0]
-            c0["uv"] = [tex_w + ov, tex_h + ov]
-            candidates.append(("VIEWPORT_BOUNDS_CLIP", f"uv_overflow_{ov}", m))
+        for subtype, tag, m in inject_viewport_bounds_clip(model, bone_index=b0_idx):
+            candidates.append(("VIEWPORT_BOUNDS_CLIP", f"{tag}", m))
 
     # 4. DETACHED_HIERARCHY (translate child/second bone cube +2.5..+5.0 units off support)
     if len(cube_bones) >= 2:

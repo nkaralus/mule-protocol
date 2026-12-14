@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -207,8 +208,8 @@ def latest_spatial_multipliers(db_path: Path = RAG2_DB_PATH) -> Dict[str, float]
         row = conn.execute(
             """SELECT aabb_intersection_miss_rate, coplanar_z_fight_miss_rate,
                       viewport_bounds_clip_miss_rate, detached_hierarchy_miss_rate
-               FROM adapter_eval_telemetry ORDER BY id DESC LIMIT 1"""
-        ).fetchone()
+               FROM adapter_eval_telemetry WHERE eval_mode NOT LIKE 'vision%' ORDER BY id DESC LIMIT 1"""
+        ).fetchone()  # Stage B vision rows carry no spatial miss rates (all 0.0) and must not mask Stage A's
     finally:
         conn.close()
     if not row:
@@ -551,7 +552,8 @@ def _norm(v: Any) -> Any:
     return re.sub(r"\s+", " ", v.strip()).lower() if isinstance(v, str) else v
 
 
-def score_text_generation(row: Dict[str, Any], text: str, validator: Any = None) -> Dict[str, Any]:
+def score_text_generation(row: Dict[str, Any], text: str, validator: Any = None,
+                          pieces: Optional[List[str]] = None) -> Dict[str, Any]:
     """Deterministic gate for one generation: exact one-line JSON object, reference key order, reference
     semantic fields (action/op/code/tool/trap_id/target), and MuleValidator when it accepts the reference."""
     ref_text = str(row.get("chosen") or row.get("expected") or "")
@@ -559,7 +561,8 @@ def score_text_generation(row: Dict[str, Any], text: str, validator: Any = None)
     out_len = max(1, len(text))
     if ref is None:  # free-text reference (canary style): normalized containment; no Mule block expected -> raw_mule_ok None
         ok = bool(ref_text) and ref_text.strip().lower() in _THINK.sub("", text).strip().lower()
-        return {"ok": ok, "valid_chars": out_len if ok else 0, "total_chars": out_len, "raw_mule_ok": None}
+        return {"ok": ok, "valid_chars": out_len if ok else 0, "total_chars": out_len, "raw_mule_ok": None,
+                "forced_tokens": 0, "total_tokens": 0}
     keys = list(ref.keys())
     valid = _valid_prefix_len(text, keys)  # strict-skeleton share, kept only for the gbnf_forced_token_rate metric
     obj = extract_json_object(text)
@@ -576,8 +579,257 @@ def score_text_generation(row: Dict[str, Any], text: str, validator: Any = None)
         except Exception:
             ok = False
     raw_ok = raw_mule_pass(text, validator) if validator is not None else None  # structured rows only
-    return {"ok": bool(ok), "valid_chars": min(valid, out_len), "total_chars": out_len, "raw_mule_ok": raw_ok}
+    forced_tokens, total_tokens = grammar_forced_tokens(pieces if pieces is not None else pseudo_tokens(text), keys)
+    return {"ok": bool(ok), "valid_chars": min(valid, out_len), "total_chars": out_len, "raw_mule_ok": raw_ok,
+            "forced_tokens": forced_tokens, "total_tokens": total_tokens}
 
+
+
+class _SkeletonGrammar:
+    """Character acceptor for the one-line grammar `{"k1": <value>, "k2": <value>, ...}` (reference key order).
+
+    step(ch) -> True when a grammar-constrained sampler would have allowed `ch`, False when it would have masked it.
+    After a violation the machine resynchronises the way a sampler does: a forced structural character (closing quote,
+    colon, comma, brace) is inserted and the offending character retried; a wrong character inside a key is replaced by
+    the key's own character. Prose before the opening brace is simply dropped. Values are checked structurally only
+    (strings, brackets), the slot rules are not part of this skeleton.
+    """
+
+    def __init__(self, keys: List[str]):
+        self.keys = list(keys)
+        self.n = 0
+        self.state = "open"
+        self.kpos = 0
+        self._reset_value()
+
+    def _reset_value(self) -> None:
+        self.depth = 0
+        self.in_str = False
+        self.esc = False
+        self.seen = False
+
+    def _after_value(self) -> None:
+        self.state = "after"
+
+    def step(self, ch: str, _retry: bool = True) -> bool:
+        st = self.state
+        if st == "done":
+            return ch == " "
+        if st == "open":
+            if ch == "{":
+                self.state = "key_q"
+                return True
+            return False  # prose, fences and spaces are masked until the opening brace
+        if st == "key_q":
+            if ch == " ":
+                return True
+            if ch == '"':
+                self.state, self.kpos = "key", 0
+                return True
+            self.state, self.kpos = "key", 0  # forced opening quote
+            if _retry:
+                self.step(ch, False)
+            return False
+        if st == "key":
+            key = self.keys[self.n] if self.n < len(self.keys) else ""
+            if self.kpos < len(key):
+                want = key[self.kpos]
+                self.kpos += 1  # a wrong character is replaced by the key's own character
+                return ch == want
+            if ch == '"':
+                self.state = "colon"
+                return True
+            if ch not in ":,}{[":
+                return False  # extra characters of an over-long key are masked until its closing quote
+            self.state = "colon"  # structural character: the grammar inserts the closing quote, then the char is retried
+            if _retry:
+                self.step(ch, False)
+            return False
+        if st == "colon":
+            if ch == " ":
+                return True
+            if ch == ":":
+                self.state = "value"
+                self._reset_value()
+                return True
+            self.state = "value"
+            self._reset_value()
+            if _retry:
+                self.step(ch, False)
+            return False
+        if st == "value":
+            if self.in_str:
+                if self.esc:
+                    self.esc = False
+                elif ch == "\\":
+                    self.esc = True
+                elif ch == '"':
+                    self.in_str = False
+                    if self.depth == 0:
+                        self._after_value()
+                return ch != "\n"
+            if not self.seen:
+                if ch == " ":
+                    return True
+                if ch in ",}]":
+                    return False  # a value is mandatory; masked
+                self.seen = True
+            if ch == '"':
+                self.in_str = True
+                return True
+            if ch in "{[":
+                self.depth += 1
+                return True
+            if ch in "}]" and self.depth > 0:
+                self.depth -= 1
+                if self.depth == 0:
+                    self._after_value()
+                return True
+            if self.depth == 0 and ch in ",}":  # scalar value ends at its terminator
+                self._after_value()
+                return self.step(ch, False)
+            return ch != "\n"
+        # after a value: ',' (more keys) or '}' (last key)
+        last = self.n >= len(self.keys) - 1
+        want = "}" if last else ","
+        if ch == " ":
+            return True
+        if ch == want:
+            if last:
+                self.state = "done"
+            else:
+                self.n += 1
+                self.state = "key_q"
+            return True
+        if last:
+            self.state = "done"
+        else:
+            self.n += 1
+            self.state = "key_q"
+        if _retry:
+            self.step(ch, False)
+        return False
+
+
+def grammar_forced_tokens(pieces: List[str], keys: List[str]) -> Tuple[int, int]:
+    """(forced, total): tokens containing at least one character the constrained grammar would have masked.
+
+    Unlike a static key-skeleton character ratio, a single early slip does not make the rest of the completion
+    count as forced: the grammar resynchronises after each violation (see _SkeletonGrammar)."""
+    g = _SkeletonGrammar(keys)
+    forced = 0
+    for piece in pieces:
+        bad = False
+        for ch in piece:
+            if not g.step(ch):
+                bad = True
+        forced += int(bad)
+    return forced, len(pieces)
+
+
+_PSEUDO_TOKEN = re.compile(r"\w+|\s|[^\w\s]")
+
+
+def pseudo_tokens(text: str) -> List[str]:
+    """Tokenizer-free fallback pieces (words / single punctuation / single whitespace)."""
+    return _PSEUDO_TOKEN.findall(text or "")
+
+
+HOLDOUT_SYSTEM = (
+    "You are a repair component, not an assistant.\n"
+    "The user message is one mule.shop_ticket/v1 JSON object describing a fault.\n"
+    "Reply with exactly one JSON object on one line: the remediation record for fault.code at locus.target_file "
+    "(patch_rig: action, op, target, code, ... | apply_guard: action, trap_id, tool, code, rule).\n"
+    "No markdown. No code fences. No thinking tags. Never ask questions."
+)
+
+
+def _ticket_for_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    """The mule.shop_ticket/v1 for a PURE_STEEL trajectory: its recorded ticket, or one rebuilt from the row."""
+    from mule_protocol.ticket import SCHEMA_VERSION, build_shop_ticket
+
+    try:
+        rej = json.loads(row.get("rejected") or "")
+    except ValueError:
+        rej = None
+    if isinstance(rej, dict) and isinstance(rej.get("fault"), dict):
+        return {"schema": SCHEMA_VERSION, **{k: v for k, v in rej.items() if k != "schema"}}
+    chosen = _strict_json_object(str(row.get("chosen") or "")) or {}
+    tkt = build_shop_ticket(
+        layer=str(row.get("layer") or "L2_GATE"), gate=str(row.get("gate") or row.get("tool_name") or ""),
+        code=str(row.get("error_code") or ""), message=str(row.get("tool_name") or ""),
+        target_file=str(chosen.get("target") or chosen.get("tool") or ""), top_rag_recipes=[],
+    )
+    return tkt.to_dict()
+
+
+def build_ticket_holdout_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Holdout row whose prompt is the active mule.shop_ticket/v1 schema; `chosen` stays the PURE_STEEL answer."""
+    ticket = _ticket_for_row(row)
+    user = json.dumps(ticket, ensure_ascii=False, separators=(",", ":"))
+    chosen = str(row.get("chosen") or "")
+    return {
+        "id": row["id"], "tool_name": row.get("tool_name"), "error_code": row.get("error_code"),
+        "gate": row.get("gate"), "layer": row.get("layer") or "L2_GATE", "prompt_schema": ticket["schema"],
+        "chosen": chosen,
+        "qwen_chatml": f"<|im_start|>system\n{HOLDOUT_SYSTEM}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n"
+                       f"<|im_start|>assistant\n{chosen}<|im_end|>",
+    }
+
+
+def _holdout_spatial_code(row: Dict[str, Any]) -> str:
+    chosen = _strict_json_object(str(row.get("chosen") or "")) or {}
+    return map_spatial_fault_code(str(chosen.get("code") or row.get("error_code") or ""), str(row.get("gate") or ""))
+
+
+def refresh_holdout(
+    sft_path: Path,
+    holdout_path: Path,
+    *,
+    ratio: float = 0.15,
+    min_per_layer: int = 3,
+    min_viewport: int = 3,
+) -> List[Dict[str, Any]]:
+    """Rebuild data/eval_holdout.jsonl from the current PURE_STEEL SFT trajectories.
+
+    Stratified across L1_SYNTAX / L2_GATE / L3_VISUAL (>= min_per_layer each when available) and guaranteed to
+    carry VIEWPORT_BOUNDS_CLIP trajectories; every row is re-rendered as a mule.shop_ticket/v1 prompt. Selection is
+    deterministic (sorted by a hash of the id). Rows of the previous holdout keep `round1_clean: true`: Round 1
+    never trained on them, so Round 1 scores on the other rows are optimistic (Round 2 excludes all of them).
+    """
+    rows = [json.loads(l) for l in sft_path.read_text(encoding="utf-8").splitlines() if l.strip()] if sft_path.is_file() else []
+    rows = [r for r in rows if r.get("id") and r.get("chosen")]
+    old_ids: set = set()
+    if holdout_path.is_file():
+        old_ids = {json.loads(l).get("id") for l in holdout_path.read_text(encoding="utf-8").splitlines() if l.strip()}
+
+    def _order(r: Dict[str, Any]) -> Any:
+        return (r["id"] not in old_ids, hashlib.sha256(str(r["id"]).encode()).hexdigest())
+
+    picked: Dict[str, Dict[str, Any]] = {}
+    by_layer: Dict[str, List[Dict[str, Any]]] = {}
+    for r in sorted(rows, key=_order):
+        by_layer.setdefault(str(r.get("layer") or "L2_GATE"), []).append(r)
+    for layer in LAYERS:
+        items = by_layer.get(layer, [])
+        k = min(len(items), max(min_per_layer, int(round(len(items) * ratio))))
+        for r in items[:k]:
+            picked[r["id"]] = r
+    vp = [r for r in sorted(rows, key=_order) if _holdout_spatial_code(r) == "VIEWPORT_BOUNDS_CLIP"]
+    for r in vp:
+        if sum(1 for p in picked.values() if _holdout_spatial_code(p) == "VIEWPORT_BOUNDS_CLIP") >= min_viewport:
+            break
+        picked.setdefault(r["id"], r)
+
+    out = []
+    for r in sorted(picked.values(), key=lambda x: (str(x.get("layer")), str(x["id"]))):
+        h = build_ticket_holdout_row(r)
+        h["round1_clean"] = r["id"] in old_ids
+        out.append(h)
+    holdout_path.parent.mkdir(parents=True, exist_ok=True)
+    holdout_path.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in out) + ("\n" if out else ""),
+                            encoding="utf-8", newline="\n")
+    return out
 
 def _chatml_prompt(row: Dict[str, Any]) -> str:
     full = str(row.get("qwen_chatml") or "")
@@ -614,6 +866,9 @@ class TextAdapterRunner:
         self.validator = MuleValidator()
         self._forced_chars = 0
         self._raw_ok = 0
+        self._forced_tokens = 0
+        self._total_tokens = 0
+        self._pieces: List[str] = []
         self._raw_n = 0
         self._total_chars = 0
         self.generations = 0
@@ -627,7 +882,10 @@ class TextAdapterRunner:
                 **inputs, max_new_tokens=self.max_new_tokens, do_sample=False, use_cache=True,
                 pad_token_id=self.tok.eos_token_id,
             )
-        return self.tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+        new_ids = out[0][inputs["input_ids"].shape[1]:]
+        self._pieces = [self.tok.decode([int(i)], skip_special_tokens=True) for i in new_ids]
+        self._pieces = [p for p in self._pieces if p != ""]  # special tokens (EOS / pad) decode to ""
+        return self.tok.decode(new_ids, skip_special_tokens=True)
 
     def predict(self, adapter_label: str, row: Dict[str, Any]) -> bool:
         if "qwen_chatml" in row:
@@ -648,14 +906,14 @@ class TextAdapterRunner:
         else:
             with self.model.disable_adapter():
                 text = self._generate(prompt)
-        res = score_text_generation(row, text, self.validator)
+        res = score_text_generation(row, text, self.validator, pieces=getattr(self, "_pieces", None))
         if is_cand:
             if res.get("raw_mule_ok") is not None:  # holdout / canary rows with a Mule-block reference
                 self._raw_n += 1
                 self._raw_ok += int(bool(res["raw_mule_ok"]))
             self.generations += 1
-            self._total_chars += res["total_chars"]
-            self._forced_chars += res["total_chars"] - res["valid_chars"]
+            self._total_tokens += res["total_tokens"]
+            self._forced_tokens += res["forced_tokens"]
         return res["ok"]
 
     def raw_mule_pass_rate(self) -> Optional[float]:
@@ -664,7 +922,7 @@ class TextAdapterRunner:
     def forced_rate(self) -> float:
         from mule.constrain import compute_gbnf_forced_token_rate
 
-        return compute_gbnf_forced_token_rate(self._forced_chars, self._total_chars)
+        return compute_gbnf_forced_token_rate(self._forced_tokens, self._total_tokens)
 
     def close(self) -> None:
         self.model = None
@@ -767,7 +1025,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--db", default="")
     parser.add_argument("--mock", action="store_true", help="offline deterministic stub (no GPU, no model load)")
     parser.add_argument("--max-new-tokens", type=int, default=1024)
+    parser.add_argument("--refresh-holdout", action="store_true",
+                        help="Rebuild data/eval_holdout.jsonl from the current PURE_STEEL SFT trajectories (shop_ticket/v1 prompts) and exit.")
     args = parser.parse_args(argv)
+
+    if args.refresh_holdout:
+        hp = Path(args.holdout) if args.holdout else (REPO_ROOT / "data" / "eval_holdout.jsonl")
+        sp = Path(args.sft) if args.sft else (REPO_ROOT / "data" / "pure_steel_sft.jsonl")
+        rows = refresh_holdout(sp, hp)
+        layers: Dict[str, int] = {}
+        for r in rows:
+            layers[r["layer"]] = layers.get(r["layer"], 0) + 1
+        print(json.dumps({"ok": True, "holdout_path": str(hp), "count": len(rows), "layers": layers,
+                          "viewport_bounds_clip": sum(1 for r in rows if _holdout_spatial_code(r) == "VIEWPORT_BOUNDS_CLIP"),
+                          "round1_clean": sum(1 for r in rows if r["round1_clean"])}, indent=2))
+        return 0
 
     if args.mode == "vision":
         vpath = Path(args.vision_path) if args.vision_path else (REPO_ROOT / "data" / "pure_steel_vision_sft.jsonl")
