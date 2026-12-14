@@ -804,7 +804,9 @@ def smelt_all(
         conn.close()
     try:
         from mule_protocol.branch_policy import compile_branch_policy
-        compile_branch_policy(db_path=db_path)
+        # a non-default (test / scratch) DB must never overwrite the live data/ or bedrock-forge-2/data routing files
+        scratch = Path(db_path).resolve() != Path(RAG2_DB_PATH).resolve()
+        compile_branch_policy(db_path=db_path, out_paths=[Path(db_path).with_name("branch_routing.json")] if scratch else None)
     except Exception:
         pass
     summary = refinery_summary(db_path=db_path)

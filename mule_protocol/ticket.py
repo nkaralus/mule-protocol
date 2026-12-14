@@ -24,6 +24,34 @@ UNIFIED_SPATIAL_CODES = (
     "VIEWPORT_BOUNDS_CLIP",
     "DETACHED_HIERARCHY",
 )
+# Cross-add-on load-order conflicts (two packs in one world) and Bedrock keyframe animation faults. They are canonical
+# fault codes for map_spatial_fault_code but stay out of UNIFIED_SPATIAL_CODES: that tuple is the fixed 4-column
+# adapter_eval_telemetry / holdout-stratification schema for rig geometry.
+CROSS_ADDON_CODES = (
+    "DUPLICATE_IDENTIFIER",
+    "TEXTURE_KEY_COLLISION",
+    "MISSING_TEXTURE_SET_COLOR",
+    "MANIFEST_UUID_COLLISION",
+    "SCRIPT_API_MISMATCH",
+)
+ANIMATION_CODES = (
+    "ANIMATION_KEYFRAME_INVALID",
+    "ANIMATION_GIMBAL_LOCK",
+    "ANIMATION_POSE_COLLISION",
+)
+CANONICAL_FAULT_CODES = UNIFIED_SPATIAL_CODES + CROSS_ADDON_CODES + ANIMATION_CODES
+_CANONICAL_ALIASES = {
+    "DUPLICATE_ID": "DUPLICATE_IDENTIFIER", "IDENTIFIER_COLLISION": "DUPLICATE_IDENTIFIER",
+    "DUPLICATE_ENTITY_IDENTIFIER": "DUPLICATE_IDENTIFIER", "DUPLICATE_ITEM_IDENTIFIER": "DUPLICATE_IDENTIFIER",
+    "TEXTURE_SHORTNAME_COLLISION": "TEXTURE_KEY_COLLISION", "TEXTURE_KEY_CONFLICT": "TEXTURE_KEY_COLLISION",
+    "TEXTURE_SET_COLOR_MISSING": "MISSING_TEXTURE_SET_COLOR", "PBR_MISSING_COLOR_REF": "MISSING_TEXTURE_SET_COLOR",
+    "UUID_COLLISION": "MANIFEST_UUID_COLLISION", "DUPLICATE_UUID": "MANIFEST_UUID_COLLISION",
+    "MANIFEST_UUID_DUPLICATE": "MANIFEST_UUID_COLLISION",
+    "SCRIPT_API_VERSION_MISMATCH": "SCRIPT_API_MISMATCH", "SCRIPT_MODULE_VERSION_MISMATCH": "SCRIPT_API_MISMATCH",
+    "KEYFRAME_INVALID": "ANIMATION_KEYFRAME_INVALID", "INVALID_KEYFRAME": "ANIMATION_KEYFRAME_INVALID",
+    "GIMBAL_LOCK": "ANIMATION_GIMBAL_LOCK", "EULER_GIMBAL_LOCK": "ANIMATION_GIMBAL_LOCK",
+    "POSE_COLLISION": "ANIMATION_POSE_COLLISION", "ANIMATION_BONE_COLLISION": "ANIMATION_POSE_COLLISION",
+}
 KINEMATIC_MOLANG_CODES = (
     "HIERARCHY_CYCLE_OR_ORPHAN",
     "PIVOT_SOCKET_DETACH",
@@ -41,7 +69,11 @@ TICKET_STATUSES = ("OPEN", "PATCHED", "DUAL_VERIFIED", "PURE_STEEL", "QUARANTINE
 
 
 def map_spatial_fault_code(raw_code: str, message: str = "") -> str:
-    """Map engine-specific Bedrock/subnetbus/Godot fault codes to the 4 unified spatial fault codes."""
+    """Map engine-specific Bedrock/subnetbus/Godot fault codes to the 4 unified spatial codes, or to a canonical
+    cross-add-on / keyframe-animation code when the raw code names one exactly (or by alias)."""
+    exact = _CANONICAL_ALIASES.get(str(raw_code or "").strip().upper(), str(raw_code or "").strip().upper())
+    if exact in CROSS_ADDON_CODES or exact in ANIMATION_CODES:  # exact (alias-folded) codes first: no substring guessing
+        return exact
     blob = f"{raw_code} {message}".lower()
     if any(k in blob for k in ("z_fight", "z-fight", "coplanar", "z_index", "coplanar_z_fight")):
         return "COPLANAR_Z_FIGHT"

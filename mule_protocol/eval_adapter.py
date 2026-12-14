@@ -603,6 +603,26 @@ def _norm(v: Any) -> Any:
     return re.sub(r"\s+", " ", v.strip()).lower() if isinstance(v, str) else v
 
 
+COPLANAR_PATCH_OPS = frozenset({"translate", "offset_coplanar_face"})
+
+
+def _is_coplanar_code(v: Any) -> bool:
+    return isinstance(v, str) and map_spatial_fault_code(v.strip()) == "COPLANAR_Z_FIGHT"
+
+
+def _semantic_equal(key: str, got: Any, want: Any, obj: Dict[str, Any], ref: Dict[str, Any]) -> bool:
+    """Normalized field compare. Z-fight family only: the engine code (Z_FIGHTING, the ticket's own fault.code) folds onto
+    the unified COPLANAR_Z_FIGHT, and `translate` / `offset_coplanar_face` (the computed patch) are the same separating move."""
+    if _norm(got) == _norm(want):
+        return True
+    if key == "code":
+        return _is_coplanar_code(got) and _is_coplanar_code(want)
+    if key == "op":
+        return (_norm(got) in COPLANAR_PATCH_OPS and _norm(want) in COPLANAR_PATCH_OPS
+                and _is_coplanar_code(obj.get("code")) and _is_coplanar_code(ref.get("code")))
+    return False
+
+
 def score_text_generation(row: Dict[str, Any], text: str, validator: Any = None,
                           pieces: Optional[List[str]] = None) -> Dict[str, Any]:
     """Deterministic gate for one generation: exact one-line JSON object, reference key order, reference
@@ -619,7 +639,7 @@ def score_text_generation(row: Dict[str, Any], text: str, validator: Any = None,
     obj = extract_json_object(text)
     ok = obj is not None
     if ok:  # gate / semantic fields: normalized compare, no key-order / one-line / exact-string requirement
-        ok = all(_norm(obj.get(k)) == _norm(ref[k]) for k in _SEMANTIC_KEYS if k in ref)
+        ok = all(_semantic_equal(k, obj.get(k), ref[k], obj, ref) for k in _SEMANTIC_KEYS if k in ref)
     if ok and isinstance(ref.get("locus"), dict):  # locus checks
         got = obj.get("locus") if isinstance(obj.get("locus"), dict) else {}
         ok = all(_norm(got.get(k)) == _norm(ref["locus"][k]) for k in _LOCUS_KEYS if k in ref["locus"])
