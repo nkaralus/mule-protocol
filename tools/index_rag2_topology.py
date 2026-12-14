@@ -294,6 +294,51 @@ def _index_forge_sop() -> None:
     })
 
 
+def _index_flagship_rules() -> None:
+    """Serve each flagship add-on's FORGE_RULES.json paths (patches/, dist/, canonical .mcaddon) via RAG 2."""
+    cfg = FORGE_ROOT / "config" / "flagship_addons.json"
+    if not cfg.is_file():
+        return
+    flagships = json.loads(cfg.read_text(encoding="utf-8")).get("flagships", [])
+    summary = []
+    for fl in flagships:
+        root = Path(fl["local_path"])
+        rules_file = Path(fl.get("rules_path") or root / "FORGE_RULES.json")
+        if not rules_file.is_file():
+            summary.append({"name": fl["name"], "rules_file": str(rules_file), "exists": False})
+            continue
+        rules = json.loads(rules_file.read_text(encoding="utf-8"))
+        patches = root / rules.get("patches_dir", "patches")
+        dist = root / rules.get("dist_dir", "dist")
+        entry = {
+            "name": fl["name"],
+            "rules_file": str(rules_file),
+            "exists": True,
+            "patches_dir": str(patches),
+            "dist_dir": str(dist),
+            "canonical_mcaddon": str(dist / rules["canonical_mcaddon_name"]) if rules.get("canonical_mcaddon_name") else None,
+            "protected_paths": rules.get("protected_paths", []),
+            "forbidden_overrides": rules.get("forbidden_overrides", []),
+        }
+        summary.append(entry)
+        rag2_write({
+            "id": f"pc_paths:flagship_rules:{fl['name']}",
+            "domain": "pc_paths",
+            "title": f"{fl['name']} FORGE_RULES.json paths (patches, dist, canonical .mcaddon)",
+            "when_to_use": "Before harvesting, patching, releasing or packaging this flagship add-on. Patches live in <addon>/patches/, builds in <addon>/dist/.",
+            "do_not_use": "Never invent paths: PATH_INVENTION_TRAP rejects any patch outside <addon>/patches/. bedrock-forge-2/dist/marketplace and data/addon_patches no longer exist.",
+            "payload": {"status": "approved", "source": str(rules_file), **entry},
+        })
+    rag2_write({
+        "id": "pc_paths:flagship_rules_index",
+        "domain": "pc_paths",
+        "title": "Flagship add-ons: FORGE_RULES.json locations and artifact paths",
+        "when_to_use": "To locate any flagship add-on's rules, patches/ and dist/ folders.",
+        "do_not_use": "Do not look for patches in bedrock-forge-2/data/addon_patches or bundles in bedrock-forge-2/dist/marketplace; both were removed.",
+        "payload": {"status": "approved", "source": str(cfg), "flagships": summary},
+    })
+
+
 def main() -> None:
     _index_pc_paths()
     _index_models_and_vram()
@@ -301,6 +346,7 @@ def main() -> None:
     _index_mcp_tool_contracts()
     _index_client_configs()
     _index_forge_sop()
+    _index_flagship_rules()
     sync_refinery_to_rag2_fts()
     print(json.dumps(rag2_manifest(), indent=2))
 
