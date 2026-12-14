@@ -16,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from bridge.rag2_store import RAG2_DB_PATH, ensure_rag2_db  # noqa: E402
 from mule_protocol.ticket import UNIFIED_SPATIAL_CODES, map_spatial_fault_code  # noqa: E402
+from mule_protocol.ticket_prompt import REMEDIATION_SYSTEM, chatml_with_answer, ticket_for_row  # noqa: E402
 
 LAYERS = ("L1_SYNTAX", "L2_GATE", "L3_VISUAL", "L4_RUNTIME_FIXTURE")
 MIN_OVERALL_IMPROVEMENT = 0.02   # +2.0%
@@ -288,21 +289,39 @@ def run_eval(
     }
 
 
-def build_blind_vision_prompt(som_image_path: str, asset_spec: Dict[str, Any]) -> Dict[str, Any]:
-    """Build a blind Gemma 4 Vision Inspector payload: ONLY 2x2 SoM image + neutral asset spec.
+def build_blind_vision_prompt(
+    som_image_path: str,
+    asset_spec: Dict[str, Any],
+    legend: Optional[List[Dict[str, Any]]] = None,
+    view: str = "sheet",
+) -> Dict[str, Any]:
+    """Build a blind Gemma 4 Vision Inspector payload: ONLY the SoM image (2x2 sheet or 320x320 zoom), a neutral
+    asset spec and the [SoM #ID -> Bone Name] legend that maps the numbered pins to exact bone names.
 
     Strips Builder patch rationales, diffs, and ground-truth fault labels to prevent confirmation bias.
     """
     neutral_keys = ("identifier", "kind", "bone_count", "texture_width", "texture_height", "stem")
     neutral_spec = {k: asset_spec[k] for k in neutral_keys if k in asset_spec}
-    return {
-        "image": str(som_image_path),
-        "neutral_spec": neutral_spec,
-        "instruction": (
-            "Inspect the 2x2 Set-of-Mark view against the neutral asset spec. "
-            "Reply with ONLY JSON: {\"verdict\": \"APPROVE\"|\"REJECT\", \"code\": <string|null>, \"locus\": <object|null>}."
-        ),
-    }
+    legend = [dict(e) for e in (legend or [])]
+    what = ("320x320 close-up crop of the suspect region (pins keep their sheet ids)" if view == "zoom"
+            else "2x2 Set-of-Mark sheet (FRONT, SIDE, TOP, ISO)")
+    instruction = (
+        f"Inspect this {what} against the neutral asset spec. Numbered pins mark the bones; use the legend to name them.\n"
+        'Reply with ONLY JSON: {"verdict": "APPROVE"|"REJECT", "code": <defect code, or "CLEAN" when the rig is fine>, '
+        '"locus": {"entity_or_bone": <exact bone name from the legend, or "none">}}.'
+    )
+    return {"image": str(som_image_path), "view": view, "neutral_spec": neutral_spec, "legend": legend,
+            "instruction": instruction}
+
+
+def vision_prompt_text(blind: Dict[str, Any]) -> str:
+    """The single text prompt shared by the vision SFT export and the live eval (1-for-1)."""
+    from mule_protocol.som_pins import legend_lines
+
+    text = blind["instruction"] + "\nNeutral spec: " + json.dumps(blind["neutral_spec"], sort_keys=True)
+    if blind.get("legend"):
+        text += "\nLegend:\n" + legend_lines(blind["legend"])
+    return text
 
 
 _VISION_CODES = frozenset(UNIFIED_SPATIAL_CODES) | {
@@ -315,7 +334,7 @@ _CODE_ALIASES = {
     "VIEWPORT": "VIEWPORT_BOUNDS_CLIP", "VIEWPORT_CLIP": "VIEWPORT_BOUNDS_CLIP", "BOUNDS_CLIP": "VIEWPORT_BOUNDS_CLIP",
     "DETACHED": "DETACHED_HIERARCHY", "FLOATING": "DETACHED_HIERARCHY", "ORPHAN": "HIERARCHY_CYCLE_OR_ORPHAN",
     "PIVOT_DETACH": "PIVOT_SOCKET_DETACH", "MIRROR_INFLATE": "MIRROR_INFLATE_TRAP", "UV_BLEED": "UV_BLEED_OVERLAP",
-    "NONE": None, "NULL": None, "N/A": None, "": None,
+    "NONE": None, "NULL": None, "N/A": None, "": None, "CLEAN": None,
 }
 _FENCE = re.compile(r"```(?:json|JSON)?\s*|```")
 
@@ -341,7 +360,7 @@ def normalize_bone(value: Any) -> Optional[str]:
     v = _BONE_PREFIX.sub("", str(value).strip().lower())
     v = re.sub(r"\s+", "_", v.strip())
     v = v.rsplit("/", 1)[-1] if "/" in v else v
-    return v or None
+    return None if v in ("", "none", "null", "n/a") else v  # "none" = no defective bone (CLEAN rigs)
 
 
 def parse_vision_response(text: str) -> Tuple[Dict[str, Any], bool]:
@@ -735,45 +754,18 @@ def pseudo_tokens(text: str) -> List[str]:
     return _PSEUDO_TOKEN.findall(text or "")
 
 
-HOLDOUT_SYSTEM = (
-    "You are a repair component, not an assistant.\n"
-    "The user message is one mule.shop_ticket/v1 JSON object describing a fault.\n"
-    "Reply with exactly one JSON object on one line: the remediation record for fault.code at locus.target_file "
-    "(patch_rig: action, op, target, code, ... | apply_guard: action, trap_id, tool, code, rule).\n"
-    "No markdown. No code fences. No thinking tags. Never ask questions."
-)
-
-
-def _ticket_for_row(row: Dict[str, Any]) -> Dict[str, Any]:
-    """The mule.shop_ticket/v1 for a PURE_STEEL trajectory: its recorded ticket, or one rebuilt from the row."""
-    from mule_protocol.ticket import SCHEMA_VERSION, build_shop_ticket
-
-    try:
-        rej = json.loads(row.get("rejected") or "")
-    except ValueError:
-        rej = None
-    if isinstance(rej, dict) and isinstance(rej.get("fault"), dict):
-        return {"schema": SCHEMA_VERSION, **{k: v for k, v in rej.items() if k != "schema"}}
-    chosen = _strict_json_object(str(row.get("chosen") or "")) or {}
-    tkt = build_shop_ticket(
-        layer=str(row.get("layer") or "L2_GATE"), gate=str(row.get("gate") or row.get("tool_name") or ""),
-        code=str(row.get("error_code") or ""), message=str(row.get("tool_name") or ""),
-        target_file=str(chosen.get("target") or chosen.get("tool") or ""), top_rag_recipes=[],
-    )
-    return tkt.to_dict()
+HOLDOUT_SYSTEM = REMEDIATION_SYSTEM  # one prompt for training, eval and live inference (see ticket_prompt.py)
+_ticket_for_row = ticket_for_row
 
 
 def build_ticket_holdout_row(row: Dict[str, Any]) -> Dict[str, Any]:
     """Holdout row whose prompt is the active mule.shop_ticket/v1 schema; `chosen` stays the PURE_STEEL answer."""
-    ticket = _ticket_for_row(row)
-    user = json.dumps(ticket, ensure_ascii=False, separators=(",", ":"))
+    ticket = ticket_for_row(row)
     chosen = str(row.get("chosen") or "")
     return {
         "id": row["id"], "tool_name": row.get("tool_name"), "error_code": row.get("error_code"),
         "gate": row.get("gate"), "layer": row.get("layer") or "L2_GATE", "prompt_schema": ticket["schema"],
-        "chosen": chosen,
-        "qwen_chatml": f"<|im_start|>system\n{HOLDOUT_SYSTEM}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n"
-                       f"<|im_start|>assistant\n{chosen}<|im_end|>",
+        "chosen": chosen, "qwen_chatml": chatml_with_answer(ticket, chosen),
     }
 
 
@@ -972,8 +964,9 @@ class VisionAdapterRunner:
         import torch
         from PIL import Image
 
-        blind = build_blind_vision_prompt(str(row["image"]), _neutral_spec_from_row(row))
-        prompt = blind["instruction"] + "\nNeutral spec: " + json.dumps(blind["neutral_spec"])
+        spec = row.get("neutral_spec") or _neutral_spec_from_row(row)
+        blind = build_blind_vision_prompt(str(row["image"]), spec, row.get("legend"), row.get("view") or "sheet")
+        prompt = vision_prompt_text(blind)
         messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]}]
         chat = self.tok.apply_chat_template(messages, add_generation_prompt=True)
         image = Image.open(blind["image"]).convert("RGB")

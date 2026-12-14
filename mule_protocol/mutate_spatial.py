@@ -34,7 +34,10 @@ from mule.prompt import build_messages  # noqa: E402
 from mule.validator import MuleValidator  # noqa: E402
 from mule_protocol.eval_adapter import latest_spatial_multipliers  # noqa: E402
 from mule_protocol.export_bench import DPO_BETA_GATES  # noqa: E402
+from mule_protocol import som_pins  # noqa: E402
+from mule_protocol.som_pins import neutral_spec_for_model  # noqa: E402
 from mule_protocol.ticket import build_shop_ticket  # noqa: E402
+from mule_protocol.ticket_prompt import remediation_messages, ticket_for_row  # noqa: E402
 
 INWARD_SHIFTS = (0.05, 0.15, 0.25, 0.35, 0.50)
 Z_FIGHT_DELTAS = (0.0001, 0.0003, 0.0005, 0.0008)
@@ -241,6 +244,19 @@ def _verify_mutation_gate(model: Dict[str, Any], expected_code: str) -> Tuple[bo
     return False, "unknown expected_code"
 
 
+def changed_bone(model: Dict[str, Any], mutated: Dict[str, Any]) -> Optional[str]:
+    """Name of the first bone whose definition differs between the golden and the mutated model (None if none/no geo)."""
+    def _bones(m: Dict[str, Any]) -> List[Dict[str, Any]]:
+        geos = m.get("minecraft:geometry") or []
+        return list((geos[0].get("bones") or []) if geos and isinstance(geos[0], dict) else [])
+
+    before, after = _bones(model), _bones(mutated)
+    for i, b in enumerate(after):
+        if i >= len(before) or b != before[i]:
+            return str(b.get("name") or f"bone_{i + 1}")
+    return None
+
+
 def inject_viewport_bounds_clip(
     model: Dict[str, Any], *, bone_index: int = 0, cube_index: int = 0,
 ) -> List[Tuple[str, str, Dict[str, Any]]]:
@@ -440,22 +456,25 @@ def generate_mutations_for_geo(
             stem = Path(target_file).stem.replace(".geo", "")
             cpath = sdir / f"{stem}_clean.png"
             bf2_render.render_sheet(model, cpath)
+            som_pins.annotate_som_pins(model, cpath)  # numbered pins matching the [SoM #ID -> Bone Name] legend
             clean_som_path = str(cpath)
         except Exception:
             clean_som_path = ""
 
+    legend = som_pins.bone_legend(model)
     for code, tag, mutated in candidates:
         ok_fail, detail = _verify_mutation_gate(mutated, code)
         if not ok_fail:
             continue
+        bone = changed_bone(model, mutated)  # the real bone the mutation touched (what the Inspector must name)
         tkt = build_shop_ticket(
             layer="L3_VISUAL",
             gate="mutate_spatial",
             code=code,
-            message=detail,
+            message=f"{detail} ({tag})",  # the tag keeps sibling mutations of one bone on distinct ticket ids
             engine="bedrock-forge-2",
             target_file=target_file,
-            entity_or_bone=tag,
+            entity_or_bone=bone or tag,
             measured={"mutation": tag, "detail": detail},
             expected_bound="valid Bedrock geometry",
         )
@@ -467,32 +486,17 @@ def generate_mutations_for_geo(
                 sdir = som_dir or (REPO_ROOT / "data" / "som")
                 mpath = sdir / f"mut-{tkt.ticket_id}_mutated.png"
                 bf2_render.render_sheet(mutated, mpath)
+                pins = som_pins.annotate_som_pins(mutated, mpath)
                 mut_som_path = str(mpath)
                 if crop_to_locus and mpath.is_file():
-                    from PIL import Image
-                    with Image.open(mpath) as sim:
-                        w, h = sim.size
-                        # Crop center of FRONT quadrant (top-left half) for high-res Gemma 4 E2B defect zoom
-                        qw, qh = max(64, w // 2), max(64, h // 2)
-                        cw, ch = max(32, qw // 2), max(32, qh // 2)
-                        cx, cy = qw // 2, qh // 2
-                        box = (max(0, cx - cw // 2), max(0, cy - ch // 2), min(qw, cx + cw // 2), min(qh, cy + ch // 2))
-                        zpath = sdir / f"mut-{tkt.ticket_id}_zoom.png"
-                        sim.crop(box).resize((320, 320), Image.NEAREST).save(zpath, format="PNG")
-                        mut_zoom_path = str(zpath)
+                    # 320x320 zoom centred on the defective bone's FRONT-view pin (falls back to the quadrant centre)
+                    zpath = sdir / f"mut-{tkt.ticket_id}_zoom.png"
+                    som_pins.zoom_crop(mpath, (pins.get(bone) or [None])[0], zpath)
+                    mut_zoom_path = str(zpath)
             except Exception:
                 mut_som_path = ""
                 mut_zoom_path = ""
-        prompt = build_messages(
-            f"Fix {code} in {target_file}: {detail}"[:480],
-            frame_id="0x2001",
-            subnet="10.2.2.0/24",
-            op="patch_rig",
-            target="%StudioBuilder",
-            ref="10.2.2.7",
-            few_shot=False,
-            fold_system=True,
-        )[0]["content"]
+        prompt = remediation_messages(ticket_for_row({"shop_ticket": tkt.to_dict()}), fold_system=True)[0]["content"]
         w = round(0.85 * float(mults.get(code, 1.0)), 4)
         rec: Dict[str, Any] = {
             "id": f"mut-{tkt.ticket_id}",
@@ -512,6 +516,10 @@ def generate_mutations_for_geo(
             rec["mutated_som_image"] = mut_som_path
         if mut_zoom_path:
             rec["mutated_zoom_image"] = mut_zoom_path
+        if bone and legend:
+            rec["target_bone"] = bone
+            rec["som_legend"] = legend
+            rec["neutral_spec"] = neutral_spec_for_model(model, target_file)
         accepted.append(rec)
     return accepted
 

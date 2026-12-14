@@ -14,7 +14,7 @@ import math
 import random
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -26,6 +26,7 @@ from mule.prompt import build_messages  # noqa: E402
 from mule_protocol.branch_policy import CAGED_WEIGHT, load_caged_keys  # noqa: E402
 from mule_protocol.eval_adapter import latest_spatial_multipliers  # noqa: E402
 from mule_protocol.ticket import UNIFIED_SPATIAL_CODES, map_spatial_fault_code  # noqa: E402
+from mule_protocol.ticket_prompt import chatml, remediation_messages, ticket_for_row  # noqa: E402
 
 SYNTAX_CODES = {"MULE", "H_PARAM", "JSON_ERROR", "FRAME", "REJECTED_BLOCK", "INVALID_SCHEMA", "L1_SLOT_SYNTAX"}
 
@@ -47,6 +48,120 @@ ROUND2_WEIGHT_CAP = 3.0  # per-sample loss weight ceiling in pure_steel_round2_m
 ROUND2_MAX_REPEAT = 4  # priority above the cap is expressed as 2-4 deterministic repeats instead of a bigger multiplier
 MIX_COLUMNS = ("id", "prompt", "chosen", "rejected", "layer", "tool_name", "error_code", "dpo_beta",
                "curriculum_weight", "weight_tags", "mix_source")
+
+
+VISION_ZOOM_SHARE = 0.5  # defect rows: half full 2x2 SoM sheets, half 320x320 locus zoom crops
+VISION_CLEAN_SHARE = 0.15  # CLEAN negatives as a share of ALL vision rows
+
+
+def load_holdout_ids(path: Path) -> set:
+    """Every id in eval_holdout.jsonl (round1_clean ones included): never exported into a training dataset."""
+    ids: set = set()
+    if path.is_file():
+        for ln in path.read_text(encoding="utf-8").splitlines():
+            try:
+                rid = json.loads(ln).get("id") if ln.strip() else None
+            except (ValueError, AttributeError):
+                continue
+            if rid:
+                ids.add(str(rid))
+    return ids
+
+
+def _stable(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def build_vision_records(
+    gate_rows: List[Dict[str, Any]], *, seed: int = 20261214, zoom_share: float = VISION_ZOOM_SHARE,
+    clean_share: float = VISION_CLEAN_SHARE,
+) -> Dict[str, Any]:
+    """pure_steel_vision_sft.jsonl rows: 50% full 2x2 sheets / 50% 320x320 zoom crops, ~15% CLEAN negatives.
+
+    Defect rows come from counterfactual records that carry a real target bone + [SoM #ID -> Bone Name] legend and
+    both images. Each defect record is used once, as a sheet or as a zoom. CLEAN rows (APPROVE / CLEAN / bone "none")
+    are drawn from the clean sheets, split the same 50/50 between sheets and zoom crops of single bones.
+    The result is shuffled with a fixed seed because the trainer and eval hold out the file's last 15%.
+    """
+    from mule_protocol.eval_adapter import build_blind_vision_prompt, vision_prompt_text
+    from mule_protocol import som_pins
+
+    spec = load_spec()
+    usable = [r for r in gate_rows if r.get("mutated_som_image") and r.get("clean_som_image")
+              and r.get("som_legend") and r.get("target_bone")]
+    usable.sort(key=lambda r: _stable(str(r.get("id"))))
+    zoomable = [r for r in usable if r.get("mutated_zoom_image")]
+    n_zoom = min(len(zoomable), int(len(usable) * zoom_share))
+    zoom_ids = {r["id"] for r in zoomable[:n_zoom]}
+    sheets = [r for r in usable if r["id"] not in zoom_ids]
+    if n_zoom:  # exact split: trim the larger side
+        sheets = sheets[:n_zoom]
+    chosen_rows = [(r, "zoom") for r in usable if r["id"] in zoom_ids] + [(r, "sheet") for r in sheets]
+
+    out: List[Dict[str, Any]] = []
+
+    def _row(rid: str, image: str, view: str, code: Optional[str], bone: Optional[str], legend: List[Dict[str, Any]],
+             nspec: Dict[str, Any], clean: bool) -> Dict[str, Any]:
+        blind = build_blind_vision_prompt(image, nspec, legend, view)
+        answer = {"verdict": "APPROVE", "code": "CLEAN", "locus": {"entity_or_bone": "none"}} if clean else {
+            "verdict": "REJECT", "code": code, "locus": {"entity_or_bone": bone}}
+        return {
+            "id": rid, "image": image, "view": view, "error_code": None if clean else code, "legend": legend,
+            "neutral_spec": blind["neutral_spec"], "clean": clean,
+            "messages": [{"role": "user", "content": vision_prompt_text(blind)},
+                         {"role": "assistant", "content": json.dumps(answer, ensure_ascii=False)}],
+        }
+
+    for r, view in chosen_rows:
+        img = r["mutated_zoom_image"] if view == "zoom" else r["mutated_som_image"]
+        nspec = r.get("neutral_spec") or {}
+        out.append(_row(f"vis-rej-{view}-{r['id']}", img, view, r.get("error_code"), r["target_bone"],
+                        r["som_legend"], nspec, False))
+
+    n_defect = len(out)
+    n_clean = max(1, int(round(n_defect * clean_share / (1.0 - clean_share)))) if n_defect else 0  # always >= 1 negative
+    clean_models: Dict[str, Dict[str, Any]] = {}
+    for r in usable:  # one golden model per clean sheet
+        if r["clean_som_image"] not in clean_models:
+            try:
+                clean_models[r["clean_som_image"]] = json.loads(r.get("chosen") or "")
+            except ValueError:
+                continue
+    clean_pool = sorted(clean_models.items(), key=lambda kv: _stable(kv[0]))
+    sheet_pool, zoom_pool = [], []
+    for img, model in clean_pool:
+        legend = som_pins.bone_legend(model)
+        nspec = som_pins.neutral_spec_for_model(model, Path(img).name.replace("_clean.png", ".geo.json"))
+        sheet_pool.append((img, "sheet", legend, nspec))
+        try:
+            pins = som_pins.pin_positions(model)
+        except Exception:
+            pins = {}
+        for e in legend:
+            zp = Path(img).with_name(f"{Path(img).stem}_{e['bone']}_zoom.png")
+            if not zp.is_file() and Path(img).is_file():
+                som_pins.zoom_crop(Path(img), (pins.get(e["bone"]) or [None])[0], zp)
+            if zp.is_file():
+                zoom_pool.append((str(zp), "zoom", legend, nspec))
+    n_clean_zoom = n_clean // 2 if zoom_pool else 0
+    n_clean_sheet = n_clean - n_clean_zoom if sheet_pool else 0
+    clean_rows: List[Tuple[str, str, List[Dict[str, Any]], Dict[str, Any]]] = []
+    for pool, k in ((sheet_pool, n_clean_sheet), (zoom_pool, n_clean_zoom)):
+        for i in range(k):  # cycle deterministically when fewer distinct clean images exist than negatives needed
+            clean_rows.append(pool[i % len(pool)] + ())
+    for i, (img, view, legend, nspec) in enumerate(clean_rows):
+        out.append(_row(f"vis-clean-{view}-{i}-{_stable(img)[:8]}", img, view, None, None, legend, nspec, True))
+
+    random.Random(seed).shuffle(out)
+    n_clean_out = sum(1 for r in out if r["clean"])
+    return {
+        "records": out, "defect_count": n_defect, "clean_count": n_clean_out,
+        "sheet_defects": sum(1 for r in out if not r["clean"] and r["view"] == "sheet"),
+        "zoom_defects": sum(1 for r in out if not r["clean"] and r["view"] == "zoom"),
+        "clean_distinct_images": len({r["image"] for r in out if r["clean"]}),
+        "zoom_unavailable": bool(usable) and not zoomable,
+    }
+
 
 
 def counterfactual_key(rec: Dict[str, Any]) -> str:
@@ -205,6 +320,7 @@ def export_all(
     real_share: float = ROUND2_REAL_SHARE,
     preserve_counterfactuals: bool = True,
     reset_pool: bool = False,
+    holdout_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Export curriculum-weighted SFT and two-tier DPO datasets.
 
@@ -219,6 +335,8 @@ def export_all(
     keep_cf = preserve_counterfactuals and not reset_pool
     odir = Path(out_dir) if out_dir is not None else (REPO_ROOT / "data")
     odir.mkdir(parents=True, exist_ok=True)
+    # Leakage guard: no eval_holdout.jsonl id (round1_clean ones included) may reach any training dataset.
+    held_ids = load_holdout_ids(holdout_path or (odir / "eval_holdout.jsonl"))
     sft_path = odir / "pure_steel_sft.jsonl"
     dpo_syn_path = odir / "pure_steel_dpo_syntax.jsonl"
     dpo_gate_path = odir / "pure_steel_dpo_gates.jsonl"
@@ -244,6 +362,8 @@ def export_all(
     finally:
         conn.close()
 
+    pure_rows = [r for r in pure_rows if r[0] not in held_ids]
+    bloom_dpo_rows = [r for r in bloom_dpo_rows if r[0] not in held_ids]
     spec = load_spec()
     spatial_mults = latest_spatial_multipliers(db_path)
     caged_branches: set = load_caged_keys(Path(routing_path) if routing_path else None)
@@ -269,18 +389,12 @@ def export_all(
             error_code=ecode, source=src, tool_branch=tool, caged_branches=caged_branches,
             spatial_multipliers=spatial_mults, flagship=pid in flagship_ids,
         )
-        intent = f"{tool}: {fix_formula or rule}"[:480]
-        gemma_msgs = build_messages(
-            intent, frame_id="0x2001", subnet="10.2.2.0/24",
-            op=tool.split(".")[-1][:32] or "studio_build", target="%StudioBuilder", ref="10.2.2.7",
-            few_shot=False, fold_system=True, spec=spec,
-        )
-        qwen_msgs = build_messages(
-            intent, frame_id="0x2001", subnet="10.2.2.0/24",
-            op=tool.split(".")[-1][:32] or "studio_build", target="%StudioBuilder", ref="10.2.2.7",
-            few_shot=False, fold_system=False, spec=spec,
-        )
         answer = ch_json if (ch_json and ch_json != "{}") else (working or "{}")
+        # the prompt is the mule.shop_ticket/v1 itself (same text eval_holdout.jsonl and live Rung 1 use)
+        ticket = ticket_for_row({"rejected": rej_json, "chosen": answer, "layer": layer, "gate": gate,
+                                 "tool_name": tool, "error_code": ecode})
+        gemma_msgs = remediation_messages(ticket, fold_system=True)
+        qwen_msgs = remediation_messages(ticket, fold_system=False)
         assistant_text = f"<thought>Guard {ecode or 'RULE'}: {rule}</thought>\n{answer}" if include_thought else answer
         sft_records.append({
             "id": pid,
@@ -291,7 +405,8 @@ def export_all(
             "curriculum_weight": weight,
             "weight_tags": _tags(pid, tool),
             "gemma_messages": gemma_msgs + [{"role": "assistant", "content": assistant_text}],
-            "qwen_chatml": _format_qwen_chatml(qwen_msgs + [{"role": "assistant", "content": assistant_text}]),
+            "qwen_chatml": chatml(qwen_msgs + [{"role": "assistant", "content": assistant_text}]),
+            "prompt_schema": ticket["schema"],
             "chosen": answer,
             "rejected": rej_json,
         })
@@ -312,12 +427,9 @@ def export_all(
             error_code=ecode, source=src, tool_branch=tool, caged_branches=caged_branches,
             spatial_multipliers=spatial_mults, flagship=rid in flagship_ids,
         )
-        prompt_msgs = build_messages(
-            f"Fix {tool} ({ecode or 'GATE'}): {rule}"[:480],
-            frame_id="0x2001", subnet="10.2.2.0/24",
-            op=tool.split(".")[-1][:32] or "studio_build", target="%StudioBuilder", ref="10.2.2.7",
-            few_shot=False, fold_system=True, spec=spec,
-        )
+        ticket = ticket_for_row({"rejected": rej, "chosen": ch, "layer": layer, "gate": "", "tool_name": tool,
+                                 "error_code": ecode})
+        prompt_msgs = remediation_messages(ticket, fold_system=True)
         is_syn = layer == "L1_SYNTAX"
         rec = {
             "id": rid,
@@ -356,8 +468,11 @@ def export_all(
                 continue
             if isinstance(rec, dict) and rec.get("source") == "counterfactual_mutator":
                 key = counterfactual_key(rec)
-                if key not in seen_cf:
+                if key not in seen_cf and str(rec.get("id")) not in held_ids:
                     seen_cf.add(key)
+                    if isinstance(rec.get("shop_ticket"), dict):  # old rows carried the slot-block prompt: re-render
+                        rec["prompt"] = remediation_messages(ticket_for_row({"shop_ticket": rec["shop_ticket"]}),
+                                                             fold_system=True)[0]["content"]
                     existing_cf.append(rec)
     cf_pool: List[Dict[str, Any]] = []
     for rec in existing_cf if round2_mix else []:
@@ -365,51 +480,23 @@ def export_all(
         # 1.0 + 2.0 * miss_rate (latest adapter_eval_telemetry), replacing the mutator's 0.85x discount
         cf_pool.append(dict(rec, curriculum_weight=round(float(spatial_mults.get(scode, 1.0)), 4)))
 
-    # Export 2x2 SoM Visual Defect Dataset for Gemma 4 (pure_steel_vision_sft.jsonl)
+    # Stage B vision dataset (pure_steel_vision_sft.jsonl): 50% 2x2 sheets / 50% locus zooms, ~15% CLEAN negatives.
     vision_path = odir / "pure_steel_vision_sft.jsonl"
-    vision_records: List[Dict[str, Any]] = []
+    vision_src: List[Dict[str, Any]] = []
+    seen_v: set = set()
     if dpo_gate_path.is_file():
-        seen_clean = set()
         for ln in dpo_gate_path.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
-                continue
             try:
-                rec = json.loads(ln)
+                rec = json.loads(ln) if ln.strip() else None
             except json.JSONDecodeError:
                 continue
-            c_img = rec.get("clean_som_image")
-            m_img = rec.get("mutated_som_image")
-            if not (c_img and m_img):
-                continue
-            tkt = rec.get("shop_ticket") or {}
-            locus = tkt.get("locus") or {}
-            msgs_rej = build_messages(
-                f"Inspect 2x2 SoM view for {rec.get('error_code', 'L3_VISUAL')} defect",
-                frame_id="0x2002", subnet="10.2.2.0/24", op="visual_gate_check",
-                target="%VisualGate", ref="10.2.2.3", few_shot=False, fold_system=True, spec=spec,
-            )
-            vision_records.append({
-                "id": f"vis-rej-{rec.get('id')}",
-                "image": m_img,
-                "error_code": rec.get("error_code"),
-                "messages": msgs_rej + [{"role": "assistant", "content": json.dumps({
-                    "verdict": "REJECT",
-                    "code": rec.get("error_code"),
-                    "locus": locus,
-                }, ensure_ascii=False)}],
-            })
-            if c_img not in seen_clean:
-                seen_clean.add(c_img)
-                vision_records.append({
-                    "id": f"vis-ok-{rec.get('id')}",
-                    "image": c_img,
-                    "error_code": None,
-                    "messages": msgs_rej + [{"role": "assistant", "content": json.dumps({
-                        "verdict": "APPROVE",
-                        "code": None,
-                        "locus": None,
-                    }, ensure_ascii=False)}],
-                })
+            if isinstance(rec, dict) and rec.get("source") == "counterfactual_mutator" and str(rec.get("id")) not in held_ids:
+                key = counterfactual_key(rec)
+                if key not in seen_v:
+                    seen_v.add(key)
+                    vision_src.append(rec)
+    vision = build_vision_records(vision_src)
+    vision_records = vision["records"]
 
     real_gate_count = len(gate_records)
     mix_real = syntax_records + gate_records  # real pairs only, before preserved counterfactual rows are appended
@@ -469,6 +556,12 @@ def export_all(
         "dpo_gates_real_count": real_gate_count,
         "counterfactuals_preserved": len(existing_cf) if keep_cf else 0,
         "vision_sft_count": len(vision_records),
+        "vision_defect_count": vision["defect_count"],
+        "vision_sheet_defects": vision["sheet_defects"],
+        "vision_zoom_defects": vision["zoom_defects"],
+        "vision_clean_count": vision["clean_count"],
+        "vision_zoom_unavailable": vision["zoom_unavailable"],
+        "holdout_ids_excluded": len(held_ids),
     }
 
 
@@ -483,6 +576,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--real-share", type=float, default=ROUND2_REAL_SHARE, help="Real share of the Round 2 mix.")
     parser.add_argument("--preserve-counterfactuals", action=argparse.BooleanOptionalAction, default=True,
                         help="Keep counterfactual_mutator rows already in pure_steel_dpo_gates.jsonl (default on).")
+    parser.add_argument("--holdout", default="", help="eval_holdout.jsonl whose ids are excluded from every training set.")
     parser.add_argument("--reset-pool", action="store_true",
                         help="Wipe the counterfactual pool: overrides --preserve-counterfactuals.")
     args = parser.parse_args(argv)
@@ -496,6 +590,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         real_share=args.real_share,
         preserve_counterfactuals=args.preserve_counterfactuals,
         reset_pool=args.reset_pool,
+        holdout_path=Path(args.holdout) if args.holdout else None,
     )
     print(json.dumps(res, indent=2))
     return 0
