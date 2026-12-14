@@ -91,6 +91,25 @@ function Set-ActiveModel([string]$Key, [string]$Adapter, [string]$GgufDir, [bool
     Write-Host "[Active] $Key -> $($gguf -join ', ') (promoted=$Promoted)" -ForegroundColor Cyan
 }
 
+function Save-PrevSnapshot([string]$Key, [string]$Adapter) {
+    # Before QLoRA overwrites $Adapter, keep the currently PROMOTED copy at <adapter>-prev so eval_adapter compares the new
+    # candidate against it instead of against itself. Unpromoted / absent adapter: no snapshot (eval falls back to base_model).
+    $reg = Join-Path $RepoRoot "data\active_models.json"
+    $src = Join-Path $RepoRoot $Adapter
+    $dst = "$src-prev"
+    if (-not (Test-Path $reg)) { Write-Host "[Snapshot] $Key : no active_models.json; eval will compare against base_model." -ForegroundColor DarkYellow; return }
+    $promoted = $false
+    try { $doc = Get-Content $reg -Raw | ConvertFrom-Json -ErrorAction Stop; $promoted = [bool]($doc.$Key.promoted) } catch { $promoted = $false }
+    if (-not ($promoted -and (Test-Path (Join-Path $src "adapter_model.safetensors")))) {
+        Write-Host "[Snapshot] $Key : no promoted adapter on disk; eval will compare against base_model." -ForegroundColor DarkYellow
+        return
+    }
+    if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }  # only our own previous snapshot
+    Copy-Item -Recurse -Force $src $dst
+    if (Test-Path (Join-Path $dst "_runs")) { Remove-Item -Recurse -Force (Join-Path $dst "_runs") }
+    Write-Host "[Snapshot] $Key : $Adapter -> $Adapter-prev (previous promoted adapter)." -ForegroundColor Cyan
+}
+
 Write-Host "[Smelt Mode] Stopping active RAG 2 / MCP / llama-server processes to free 16 GB System RAM..." -ForegroundColor Cyan
 Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='llama-server.exe'" | Where-Object {
     $_.CommandLine -match "rag2_server\.py|rag_server\.py|bedrock_forge_2\.server|llama-server"
@@ -183,6 +202,8 @@ try {
 
     if ($TrainQLoRA) {
         Assert-FreeSpace "before Stage A"
+        Save-PrevSnapshot "qwen" "data/qwen-forge-v1"
+        if (-not $SkipStageB) { Save-PrevSnapshot "gemma_inspector" "data/gemma4-inspector-v1" }
         # Python training code lives in single-quoted here-strings: no PowerShell interpolation, and NO double
         # quotes inside (PS 5.1 strips them when passing -c). Parameters travel through environment variables.
         $env:MULE_MAX_STEPS = "$MaxSteps"

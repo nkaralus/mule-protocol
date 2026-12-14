@@ -522,6 +522,38 @@ def raw_mule_pass(text: str, validator: Any) -> bool:
         return False
 
 
+REMEDIATION_ACTIONS = ("patch_rig", "apply_guard")
+
+
+def expects_remediation(row: Dict[str, Any], ref: Optional[Dict[str, Any]]) -> bool:
+    """True when the row's prompt is a mule.shop_ticket/v1 and its reference is a remediation record (not a Mule slot block)."""
+    if isinstance(ref, dict) and ref.get("action") in REMEDIATION_ACTIONS:
+        return True
+    return str(row.get("prompt_schema") or "") == "mule.shop_ticket/v1" and isinstance(ref, dict) and "frame_id" not in ref
+
+
+def raw_remediation_pass(text: str) -> bool:
+    """Raw, unstripped output is exactly one valid remediation JSON object: it starts with `{` (surrounding whitespace aside),
+    carries no <think> tag or markdown fence anywhere, parses as a single object with no duplicate keys or trailing text,
+    and has the required remediation fields (patch_rig: op + target + code | apply_guard: tool/trap_id + code + rule)."""
+    if not isinstance(text, str):
+        return False
+    body = text.strip()
+    if not body.startswith("{") or "```" in body or re.search(r"</?think>", body, re.I):
+        return False
+    obj = _strict_json_object(body)
+    if obj is None:
+        return False
+    action = obj.get("action")
+    if action not in REMEDIATION_ACTIONS or not isinstance(obj.get("code"), str) or not obj["code"]:
+        return False
+    def _s(k: str) -> bool:
+        return isinstance(obj.get(k), str) and bool(obj[k].strip())
+    if action == "patch_rig":
+        return _s("op") and _s("target")
+    return (_s("tool") or _s("trap_id")) and _s("rule")
+
+
 _THINK = re.compile(r"<think>.*?(?:</think>|\Z)", re.S | re.I)
 _SEMANTIC_KEYS = ("action", "op", "code", "tool", "trap_id", "target", "gate")
 _LOCUS_KEYS = ("entity_or_bone", "target_file", "node_ip")
@@ -597,7 +629,10 @@ def score_text_generation(row: Dict[str, Any], text: str, validator: Any = None,
                 ok = bool(validator.validate_raw(json.dumps(obj, separators=(",", ":")))[0])
         except Exception:
             ok = False
-    raw_ok = raw_mule_pass(text, validator) if validator is not None else None  # structured rows only
+    if expects_remediation(row, ref):  # mule.shop_ticket/v1 remediation prompt: raw output must itself be the patch JSON
+        raw_ok = raw_remediation_pass(text)
+    else:
+        raw_ok = raw_mule_pass(text, validator) if validator is not None else None  # legacy Mule slot block rows only
     forced_tokens, total_tokens = grammar_forced_tokens(pieces if pieces is not None else pseudo_tokens(text), keys)
     return {"ok": bool(ok), "valid_chars": min(valid, out_len), "total_chars": out_len, "raw_mule_ok": raw_ok,
             "forced_tokens": forced_tokens, "total_tokens": total_tokens}
@@ -831,6 +866,48 @@ def _chatml_prompt(row: Dict[str, Any]) -> str:
     return full
 
 
+BASE_MODEL_LABEL = "base_model"
+PROD_PLACEHOLDERS = ("", "current_prod_adapter")
+
+
+def _registry_promoted(registry_path: Path, adapter_dir: Path) -> Optional[bool]:
+    """promoted flag of the active_models.json entry whose adapter path ends with adapter_dir's name; None = unknown."""
+    try:
+        doc = json.loads(Path(registry_path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    name = Path(adapter_dir).name.lower()
+    for entry in (doc.values() if isinstance(doc, dict) else []):
+        if isinstance(entry, dict) and Path(str(entry.get("adapter", "")).replace("\\", "/")).name.lower() == name:
+            return bool(entry.get("promoted"))
+    return None
+
+
+def resolve_prod_adapter(prod: str, cand: str, registry_path: Optional[Path] = None) -> str:
+    """Label of the adapter the candidate is compared against.
+
+    An explicit prod directory that is not the candidate wins. Otherwise the previous promoted snapshot
+    `<cand>-prev` (written by smelt.ps1 before training overwrites the candidate directory) is used, but only when
+    it exists with weights AND the registry does not say the adapter is unpromoted. With no usable snapshot the
+    candidate is compared against base_model (Stage B's behaviour), never against itself.
+    """
+    cand_p = Path(cand)
+    if prod not in PROD_PLACEHOLDERS and prod != BASE_MODEL_LABEL:
+        pp = Path(prod)
+        if pp.is_dir() and pp.resolve() != cand_p.resolve():
+            return str(prod)
+        return BASE_MODEL_LABEL
+    if prod == BASE_MODEL_LABEL:
+        return BASE_MODEL_LABEL
+    prev = cand_p.with_name(cand_p.name + "-prev")
+    if not (prev / "adapter_model.safetensors").is_file():
+        return BASE_MODEL_LABEL
+    reg = Path(registry_path) if registry_path else (REPO_ROOT / "data" / "active_models.json")
+    if _registry_promoted(reg, cand_p) is False:
+        return BASE_MODEL_LABEL
+    return str(prev)
+
+
 class TextAdapterRunner:
     """Loads the base model + trained LoRA once (4-bit, Unsloth) and answers predict(label, row).
 
@@ -1062,8 +1139,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps({k: (str(v)[:1200] if k == "raw_samples" else v) for k, v in res.items()}, indent=2, default=str))
         return 0 if res["approved"] else 2
 
+    prod_label = resolve_prod_adapter(args.prod, args.cand)
     common = dict(
-        prod_adapter=args.prod,
+        prod_adapter=prod_label,
         cand_adapter=args.cand,
         holdout_path=Path(args.holdout) if args.holdout else None,
         sft_path=Path(args.sft) if args.sft else None,
@@ -1075,7 +1153,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not Path(args.cand).is_dir():
             print(json.dumps({"ok": False, "error": f"candidate adapter not found: {args.cand}"}, indent=2))
             return 3
-        runner = TextAdapterRunner(args.cand, args.prod, max_new_tokens=args.max_new_tokens)
+        runner = TextAdapterRunner(args.cand, "" if prod_label == BASE_MODEL_LABEL else prod_label, max_new_tokens=args.max_new_tokens)
         try:
             res = run_eval(**common, predict_fn=runner.predict, forced_rate_fn=runner.forced_rate,
                            raw_rate_fn=runner.raw_mule_pass_rate, eval_mode="real")

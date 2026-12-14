@@ -28,6 +28,31 @@ from mule_protocol.smelt import (  # noqa: E402
 
 BF2_ROOT = REPO_ROOT.parent / "bedrock-forge-2"
 
+
+def _session_path(value, suffixes):
+    """Caller-supplied file path for session_gbnf: must be a *.json/*.sqlite file inside this repo, forge-2, or MULE_GBNF_EXTRA_ROOTS."""
+    import os
+    if not value:
+        return None
+    p = Path(str(value)).resolve()
+    roots = [REPO_ROOT.resolve(), BF2_ROOT.resolve()] + [Path(x).resolve() for x in os.environ.get("MULE_GBNF_EXTRA_ROOTS", "").split(os.pathsep) if x]
+    if p.suffix.lower() not in suffixes or not any(p == r or r in p.parents for r in roots):
+        raise ValueError(f"path not allowed: {value}")
+    return p
+
+
+def session_gbnf(payload):
+    """POST /api/constrain/session_gbnf {ticket, geo_json_path?, bus_db_path?, clamps_path?} -> {ok, grammar, bones, ...}."""
+    from mule_protocol.constrain import compile_session_gbnf_report
+    ticket = payload.get("ticket")
+    if not isinstance(ticket, dict):
+        raise ValueError("ticket (mule.shop_ticket/v1 object) is required")
+    geo = _session_path(payload.get("geo_json_path"), {".json"})
+    bus = _session_path(payload.get("bus_db_path"), {".sqlite", ".db"})
+    clamps = _session_path(payload.get("clamps_path"), {".json"})
+    rep = compile_session_gbnf_report(ticket, geo, bus, clamps)
+    return {"ok": True, **rep}
+
 HOST = "127.0.0.1"
 PORT = 8768
 
@@ -300,6 +325,11 @@ class Rag2Handler(BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "error": str(exc)})
         elif self.path == "/api/refinery/export":
             self._json(200, export_bench_datasets())
+        elif self.path == "/api/constrain/session_gbnf":
+            try:
+                self._json(200, session_gbnf(payload))
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
         else:
             self._json(404, {"error": "not found"})
 

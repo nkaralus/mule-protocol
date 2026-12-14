@@ -40,7 +40,9 @@ from mule_protocol.ticket import build_shop_ticket  # noqa: E402
 from mule_protocol.ticket_prompt import remediation_messages, ticket_for_row  # noqa: E402
 
 INWARD_SHIFTS = (0.05, 0.15, 0.25, 0.35, 0.50)
-Z_FIGHT_DELTAS = (0.0001, 0.0003, 0.0005, 0.0008)
+Z_FIGHT_SHIMMER_DELTA = 0.0002   # sub-threshold shimmer: < 0.001 at 0.5x, 1.0x and 2.0x
+ZFIGHT_SCALES = (0.5, 1.0, 2.0)
+ZFIGHT_EPS = 0.001
 DETACH_OFFSETS = (2.5, 3.0, 4.0, 5.0)
 UV_OVERFLOWS = (16, 32, 48, 64)
 
@@ -49,7 +51,7 @@ def _cubes_overlap(o1: List[float], s1: List[float], o2: List[float], s2: List[f
     return all(min(o1[k] + s1[k], o2[k] + s2[k]) - max(o1[k], o2[k]) > eps for k in range(3))
 
 
-def _check_coplanar_z_fight(model: Dict[str, Any]) -> bool:
+def _geo_cubes(model: Dict[str, Any]) -> List[Tuple[List[float], List[float]]]:
     geos = model.get("minecraft:geometry") or []
     bones = geos[0].get("bones", []) if geos and isinstance(geos[0], dict) else []
     cubes: List[Tuple[List[float], List[float]]] = []
@@ -58,6 +60,19 @@ def _check_coplanar_z_fight(model: Dict[str, Any]) -> bool:
             o, s = c.get("origin"), c.get("size")
             if isinstance(o, list) and isinstance(s, list) and len(o) == 3 and len(s) == 3:
                 cubes.append(([float(v) for v in o], [float(v) for v in s]))
+    return cubes
+
+
+def zfight_patterns(model: Dict[str, Any], scale: float = 1.0) -> List[str]:
+    """Coplanar z-fight patterns present in the model at `scale` (cube coordinates multiplied by it).
+
+    near      two faces on separate cubes 0 < distance < 0.001 apart (footprints overlapping on the other two axes)
+    flush     two SAME-SIDE faces (both min or both max) at distance exactly 0 over an overlapping footprint
+              (opposite-side contact, i.e. abutting cubes, is NOT a z-fight and is never flagged)
+    centerline  two cubes whose inner faces both sit on the x = 0.0 plane (|x| < 0.001) over an overlapping y/z footprint
+    """
+    cubes = [([v * scale for v in o], [v * scale for v in sz]) for o, sz in _geo_cubes(model)]
+    found: List[str] = []
     for i in range(len(cubes)):
         o1, s1 = cubes[i]
         m1 = [o1[k] + s1[k] for k in range(3)]
@@ -66,13 +81,30 @@ def _check_coplanar_z_fight(model: Dict[str, Any]) -> bool:
             m2 = [o2[k] + s2[k] for k in range(3)]
             for ax in range(3):
                 other = [k for k in range(3) if k != ax]
-                if not all(min(m1[k], m2[k]) - max(o1[k], o2[k]) > 0.001 for k in other):
+                if not all(min(m1[k], m2[k]) - max(o1[k], o2[k]) > ZFIGHT_EPS for k in other):
                     continue
-                for f1 in (o1[ax], m1[ax]):
-                    for f2 in (o2[ax], m2[ax]):
-                        if 0.0 < abs(f1 - f2) < 0.001:
-                            return True
-    return False
+                for side1, f1 in ((0, o1[ax]), (1, m1[ax])):
+                    for side2, f2 in ((0, o2[ax]), (1, m2[ax])):
+                        d = abs(f1 - f2)
+                        if 0.0 < d < ZFIGHT_EPS and "near" not in found:
+                            found.append("near")
+                        elif d == 0.0 and side1 == side2 and "flush" not in found:
+                            found.append("flush")
+                if ax == 0:
+                    left, right = (m1[0], o2[0]) if m1[0] <= o2[0] + ZFIGHT_EPS else (m2[0], o1[0])
+                    if abs(left) < ZFIGHT_EPS and abs(right) < ZFIGHT_EPS and "centerline" not in found:
+                        # both inner faces on the x = 0 plane (cube 1 left of 2, or 2 left of 1)
+                        if (m1[0] <= ZFIGHT_EPS and o2[0] >= -ZFIGHT_EPS) or (m2[0] <= ZFIGHT_EPS and o1[0] >= -ZFIGHT_EPS):
+                            found.append("centerline")
+    return found
+
+
+def _check_coplanar_z_fight(model: Dict[str, Any], scale: float = 1.0) -> bool:
+    return bool(zfight_patterns(model, scale))
+
+
+def _zfight_at_all_scales(model: Dict[str, Any]) -> bool:
+    return all(_check_coplanar_z_fight(model, sc) for sc in ZFIGHT_SCALES)
 
 
 def _check_aabb_intersection(model: Dict[str, Any]) -> bool:
@@ -118,9 +150,14 @@ def _verify_mutation_gate(model: Dict[str, Any], expected_code: str) -> Tuple[bo
             return True, "non-parent/child AABB overlap detected"
         return False, "no AABB overlap detected"
     if expected_code == "COPLANAR_Z_FIGHT":
-        if _check_coplanar_z_fight(model):
-            return True, "coplanar face separation < 0.001 units detected"
-        return False, "no coplanar z-fighting detected"
+        if _zfight_at_all_scales(model):
+            from bedrock_forge_2 import geometry as _geo
+            hit = _geo.inspect_coplanar_z_fight(model, scales=ZFIGHT_SCALES)  # forge-2's own detector (delta > 0 only)
+            kinds = "/".join(zfight_patterns(model))
+            if hit:
+                return True, f"{hit['message']} [{kinds}]"
+            return True, f"coplanar faces ({kinds}) < 0.001 units detected at 0.5x / 1.0x / 2.0x"
+        return False, "no coplanar z-fighting detected at every scale"
     if expected_code == "VIEWPORT_BOUNDS_CLIP":
         if not rep.ok and ("uv" in err_blob or "bound" in err_blob or "exceeds" in err_blob):
             return True, rep.errors[0]
@@ -313,6 +350,61 @@ def inject_viewport_bounds_clip(
     return out
 
 
+def inject_coplanar_z_fight(
+    model: Dict[str, Any], *, bone_a: int, bone_b: int,
+) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """COPLANAR_Z_FIGHT counterfactuals, three deterministic patterns: [(pattern, tag, mutated_model), ...].
+
+    Only cube B (first cube of `bone_b`) moves, except the centerline pattern, which moves A and B onto x = 0.
+      flush       delta = 0.0     B's far face lands exactly on A's far face (same side, footprints overlap), per axis
+      shimmer     delta = 0.0002  the same, B's face 0.0002 past A's: below the 0.001 threshold at 0.5x / 1.0x / 2.0x
+      centerline  left/right panels (A and B) whose inner faces both collapse onto the x = 0.0 plane
+    Patterns that the clean model already shows are skipped, so a hit always comes from the mutation.
+    The caller still proves every mutation through MuleValidator + the scale-sweep gate.
+    """
+    geos = model.get("minecraft:geometry") or []
+    if not geos or not isinstance(geos[0], dict):
+        return []
+    try:
+        ca = geos[0]["bones"][bone_a]["cubes"][0]
+        cb = geos[0]["bones"][bone_b]["cubes"][0]
+        oa, sa = [float(v) for v in ca["origin"]], [float(v) for v in ca["size"]]
+        sb = [float(v) for v in cb["size"]]
+    except (KeyError, IndexError, TypeError, ValueError):
+        return []
+    clean = set(zfight_patterns(model))
+    out: List[Tuple[str, str, Dict[str, Any]]] = []
+
+    def _b_to(origin: List[float]) -> Dict[str, Any]:
+        m = copy.deepcopy(model)
+        m["minecraft:geometry"][0]["bones"][bone_b]["cubes"][0]["origin"] = [round(v, 6) for v in origin]
+        return m
+
+    def _far_aligned(axis: int, extra: float) -> List[float]:
+        origin = [oa[k] + (sa[k] - sb[k]) / 2.0 + 0.25 * min(sa[k], sb[k]) for k in range(3)]  # off-centre: no accidental coincident faces on the two other axes
+        origin[axis] = oa[axis] + sa[axis] - sb[axis] + extra     # B's far face = A's far face (+ extra)
+        return origin
+
+    for axis, name in enumerate("xyz"):
+        if "flush" not in clean:
+            out.append(("flush", f"coplanar_flush_{name}_0.0", _b_to(_far_aligned(axis, 0.0))))
+        if "near" not in clean:
+            out.append(("shimmer", f"coplanar_shimmer_{name}_{Z_FIGHT_SHIMMER_DELTA}", _b_to(_far_aligned(axis, Z_FIGHT_SHIMMER_DELTA))))
+
+    if "centerline" not in clean:
+        m = copy.deepcopy(model)
+        bones = m["minecraft:geometry"][0]["bones"]
+        a_o = [float(v) for v in bones[bone_a]["cubes"][0]["origin"]]
+        b_o = [float(v) for v in bones[bone_b]["cubes"][0]["origin"]]
+        a_o[0] = -sa[0]                      # left panel: inner (max-x) face on x = 0.0
+        b_o[0] = 0.0                         # right panel: inner (min-x) face on x = 0.0
+        b_o[1], b_o[2] = a_o[1], a_o[2]      # share the y/z footprint so the collapsed faces overlap
+        bones[bone_a]["cubes"][0]["origin"] = [round(v, 6) for v in a_o]
+        bones[bone_b]["cubes"][0]["origin"] = [round(v, 6) for v in b_o]
+        out.append(("centerline", "coplanar_centerline_x0", m))
+    return out
+
+
 def generate_mutations_for_geo(
     model: Dict[str, Any],
     *,
@@ -355,17 +447,10 @@ def generate_mutations_for_geo(
             c1["origin"] = [float(o0[0]) + float(s0[0]) - d, float(o0[1]), float(o0[2])]
             candidates.append(("AABB_INTERSECTION", f"inward_shift_{d}", m))
 
-    # 2. COPLANAR_Z_FIGHT (align face within < 0.001 units across 4 deltas)
+    # 2. COPLANAR_Z_FIGHT: flush (0.0) / sub-threshold shimmer (0.0002) / centerline collapse, gated at 0.5x, 1.0x, 2.0x
     if len(cube_bones) >= 2:
-        b0_idx, b0 = cube_bones[0]
-        b1_idx, b1 = cube_bones[1]
-        c0 = b0["cubes"][0]
-        o0 = c0["origin"]
-        for d in Z_FIGHT_DELTAS:
-            m = copy.deepcopy(model)
-            c1 = m["minecraft:geometry"][0]["bones"][b1_idx]["cubes"][0]
-            c1["origin"] = [float(o0[0]) + d, float(o0[1]), float(o0[2])]
-            candidates.append(("COPLANAR_Z_FIGHT", f"coplanar_{d}", m))
+        for _pat, tag, m in inject_coplanar_z_fight(model, bone_a=cube_bones[0][0], bone_b=cube_bones[1][0]):
+            candidates.append(("COPLANAR_Z_FIGHT", tag, m))
 
     # 3. VIEWPORT_BOUNDS_CLIP: Subtype A (UV canvas overflow) + Subtype B (render-box / scale clip)
     if cube_bones:
