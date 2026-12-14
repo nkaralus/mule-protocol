@@ -8,7 +8,9 @@ Exports:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import random
 import sys
 from pathlib import Path
@@ -41,6 +43,55 @@ FLAGSHIP_REPO_MARKERS = ("air-ship-mincraft-addon",)
 MAX_CURRICULUM_WEIGHT = 16.0  # ceiling on the product of layer x family x organic x caged x flagship x spatial
 ROUND2_REAL_SHARE = 0.6  # Round 2 mix: 60% real PURE_STEEL / 40% counterfactual_mutator
 MAX_CANARY_DRIFT = 0.015
+ROUND2_WEIGHT_CAP = 3.0  # per-sample loss weight ceiling in pure_steel_round2_mix.jsonl (mean is normalized to 1.0)
+ROUND2_MAX_REPEAT = 4  # priority above the cap is expressed as 2-4 deterministic repeats instead of a bigger multiplier
+MIX_COLUMNS = ("id", "prompt", "chosen", "rejected", "layer", "tool_name", "error_code", "dpo_beta",
+               "curriculum_weight", "weight_tags", "mix_source")
+
+
+def counterfactual_key(rec: Dict[str, Any]) -> str:
+    """Stable identity of a counterfactual row: ticket_id when present, else hash(prompt|chosen|rejected)."""
+    tid = rec.get("ticket_id") or (rec.get("shop_ticket") or {}).get("ticket_id")
+    if tid:
+        return f"ticket:{tid}"
+    blob = "\x1f".join(str(rec.get(k) or "") for k in ("prompt", "chosen", "rejected"))
+    return "hash:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def repeat_count(weight: float) -> int:
+    """1x up to the cap; above it 2..ROUND2_MAX_REPEAT copies (ceil(w / cap))."""
+    if weight <= ROUND2_WEIGHT_CAP:
+        return 1
+    return min(ROUND2_MAX_REPEAT, max(2, math.ceil(weight / ROUND2_WEIGHT_CAP)))
+
+
+def normalize_round2_weights(
+    mix: List[Dict[str, Any]], *, cap: float = ROUND2_WEIGHT_CAP, seed: int = 20261214,
+) -> List[Dict[str, Any]]:
+    """Turn raw curriculum weights (up to 16x) into a training list with per-sample weight mean == 1.0, max <= cap.
+
+    Records above `cap` are repeated 2-4x (deterministically, spread by a seeded shuffle) with the raw weight split
+    across the copies; then weights are rescaled to mean 1.0 and clipped at `cap`, iterating until both hold.
+    """
+    items: List[Dict[str, Any]] = []
+    for r in sorted(mix, key=lambda x: (str(x.get("mix_source")), str(x.get("id")))):
+        raw = float(r.get("curriculum_weight", 1.0))
+        k = repeat_count(raw)
+        for i in range(k):
+            items.append(dict(r, weight=raw / k, repeat_index=i, repeat_of=k))
+    random.Random(seed).shuffle(items)
+    if not items:
+        return items
+    ws = [x["weight"] for x in items]
+    n = len(ws)
+    for _ in range(200):
+        s = sum(ws)
+        ws = [min(cap, w * n / s) for w in ws]
+        if abs(sum(ws) / n - 1.0) < 1e-9:
+            break
+    for x, w in zip(items, ws):
+        x["weight"] = round(w, 6)
+    return items
 
 
 def infer_layer(error_code: str, gate: str = "") -> str:
@@ -152,14 +203,20 @@ def export_all(
     routing_path: Optional[Path] = None,
     round2_mix: bool = False,
     real_share: float = ROUND2_REAL_SHARE,
+    preserve_counterfactuals: bool = True,
+    reset_pool: bool = False,
 ) -> Dict[str, Any]:
     """Export curriculum-weighted SFT and two-tier DPO datasets.
 
     Q2 local_caged branches get CAGED_WEIGHT (2.0x) and flagship (air-ship-mincraft-addon) PURE_STEEL gets
     FLAGSHIP_WEIGHT (2.0x), both multiplicative and capped at MAX_CURRICULUM_WEIGHT. The flagship boost is withheld
     while the newest adapter_eval_telemetry canary_delta is below -1.5% (canary drift veto).
-    With round2_mix, also writes pure_steel_round2_mix.jsonl (60% real / 40% counterfactual_mutator pairs).
+    With round2_mix, also writes pure_steel_round2_mix.jsonl (60% real / 40% counterfactual_mutator pairs, weights
+    normalized to mean 1.0 / max 3.0, higher priority expressed as 2-4 repeats).
+    Existing source == "counterfactual_mutator" rows in pure_steel_dpo_gates.jsonl survive the rewrite (deduplicated by
+    ticket_id or prompt+chosen+rejected hash) unless reset_pool is set or preserve_counterfactuals is False.
     """
+    keep_cf = preserve_counterfactuals and not reset_pool
     odir = Path(out_dir) if out_dir is not None else (REPO_ROOT / "data")
     odir.mkdir(parents=True, exist_ok=True)
     sft_path = odir / "pure_steel_sft.jsonl"
@@ -289,18 +346,24 @@ def export_all(
         p.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8", newline="\n")
 
     # Counterfactual pool for the Round 2 mix: read BEFORE the gates file is rewritten below.
-    cf_pool: List[Dict[str, Any]] = []
-    if round2_mix and dpo_gate_path.is_file():
+    existing_cf: List[Dict[str, Any]] = []
+    seen_cf: set = set()
+    if (keep_cf or round2_mix) and dpo_gate_path.is_file():
         for ln in dpo_gate_path.read_text(encoding="utf-8").splitlines():
             try:
                 rec = json.loads(ln) if ln.strip() else None
             except json.JSONDecodeError:
                 continue
             if isinstance(rec, dict) and rec.get("source") == "counterfactual_mutator":
-                scode = map_spatial_fault_code(str(rec.get("error_code") or ""))
-                # 1.0 + 2.0 * miss_rate (latest adapter_eval_telemetry), replacing the mutator's 0.85x discount
-                rec["curriculum_weight"] = round(float(spatial_mults.get(scode, 1.0)), 4)
-                cf_pool.append(rec)
+                key = counterfactual_key(rec)
+                if key not in seen_cf:
+                    seen_cf.add(key)
+                    existing_cf.append(rec)
+    cf_pool: List[Dict[str, Any]] = []
+    for rec in existing_cf if round2_mix else []:
+        scode = map_spatial_fault_code(str(rec.get("error_code") or ""))
+        # 1.0 + 2.0 * miss_rate (latest adapter_eval_telemetry), replacing the mutator's 0.85x discount
+        cf_pool.append(dict(rec, curriculum_weight=round(float(spatial_mults.get(scode, 1.0)), 4)))
 
     # Export 2x2 SoM Visual Defect Dataset for Gemma 4 (pure_steel_vision_sft.jsonl)
     vision_path = odir / "pure_steel_vision_sft.jsonl"
@@ -348,6 +411,10 @@ def export_all(
                     }, ensure_ascii=False)}],
                 })
 
+    real_gate_count = len(gate_records)
+    mix_real = syntax_records + gate_records  # real pairs only, before preserved counterfactual rows are appended
+    if keep_cf:
+        gate_records = gate_records + existing_cf
     _write_jsonl(sft_path, sft_records)
     _write_jsonl(dpo_syn_path, syntax_records)
     _write_jsonl(dpo_gate_path, gate_records)
@@ -368,12 +435,18 @@ def export_all(
 
     mix_info: Dict[str, Any] = {}
     if round2_mix:
-        mix = build_round2_mix(syntax_records + gate_records, cf_pool, real_share=real_share)
+        mix = build_round2_mix(mix_real, cf_pool, real_share=real_share)
+        expanded = normalize_round2_weights(mix)
         mix_path = odir / "pure_steel_round2_mix.jsonl"
-        _write_jsonl(mix_path, mix)
+        # fixed column set: the trainer loads real and counterfactual rows into one datasets table
+        _write_jsonl(mix_path, [{**{k: r.get(k) for k in MIX_COLUMNS}, "weight": r["weight"],
+                                 "repeat_index": r["repeat_index"], "repeat_of": r["repeat_of"]} for r in expanded])
         n_real = sum(1 for r in mix if r["mix_source"] == "real_pure_steel")
         mix_info = {
             "round2_mix_path": str(mix_path), "round2_mix_count": len(mix), "round2_real_count": n_real,
+            "round2_expanded_count": len(expanded),
+            "round2_mean_weight": round(sum(r["weight"] for r in expanded) / len(expanded), 6) if expanded else 0.0,
+            "round2_max_weight": max((r["weight"] for r in expanded), default=0.0),
             "round2_counterfactual_count": len(mix) - n_real,
             "round2_real_share": round(n_real / len(mix), 4) if mix else 0.0,
             "counterfactual_pool": len(cf_pool),
@@ -393,6 +466,8 @@ def export_all(
         "sft_count": len(sft_records),
         "dpo_syntax_count": len(syntax_records),
         "dpo_gates_count": len(gate_records),
+        "dpo_gates_real_count": real_gate_count,
+        "counterfactuals_preserved": len(existing_cf) if keep_cf else 0,
         "vision_sft_count": len(vision_records),
     }
 
@@ -406,6 +481,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--round2-mix", action="store_true",
                         help="Also write pure_steel_round2_mix.jsonl: 60%% real PURE_STEEL / 40%% counterfactual_mutator.")
     parser.add_argument("--real-share", type=float, default=ROUND2_REAL_SHARE, help="Real share of the Round 2 mix.")
+    parser.add_argument("--preserve-counterfactuals", action=argparse.BooleanOptionalAction, default=True,
+                        help="Keep counterfactual_mutator rows already in pure_steel_dpo_gates.jsonl (default on).")
+    parser.add_argument("--reset-pool", action="store_true",
+                        help="Wipe the counterfactual pool: overrides --preserve-counterfactuals.")
     args = parser.parse_args(argv)
 
     res = export_all(
@@ -415,6 +494,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         routing_path=Path(args.routing) if args.routing else None,
         round2_mix=args.round2_mix,
         real_share=args.real_share,
+        preserve_counterfactuals=args.preserve_counterfactuals,
+        reset_pool=args.reset_pool,
     )
     print(json.dumps(res, indent=2))
     return 0

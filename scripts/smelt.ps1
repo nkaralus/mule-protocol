@@ -14,6 +14,8 @@
   Stage B base model (default Gemma 4 E2B 4-bit: fits 12 GB VRAM / 16 GB RAM; E4B needs ~12 GB free host RAM to offload).
 .PARAMETER SkipStageB
   Train / eval / export only Stage A (Qwen).
+.PARAMETER Round2
+  Round 2 curriculum (implies -TrainQLoRA; mutually exclusive with -EvalOnly): export_bench (counterfactuals preserved) -> mutate_spatial --engine bedrock --render-som --crop-to-locus -> export_bench --round2-mix, then Stage A's DPO phases train on data/pure_steel_round2_mix.jsonl (L1_SYNTAX rows at beta 0.1, the rest at beta 0.2). max_grad_norm = 0.5 in every trainer.
 .PARAMETER EvalOnly
   No training. Stops RAG 2 / llama-server to free host RAM, runs eval_adapter.py on the ALREADY-SAVED adapters (Stage A data/qwen-forge-v1 holdout+canary, Stage B data/gemma4-inspector-v1 blind 2x2 SoM vision), exports GGUFs (add -ForceExportGguf to export even when an eval did not promote), updates data/active_models.json and restarts RAG 2. Run it from a standalone terminal, not a background shell.
 .PARAMETER ForceExportGguf
@@ -36,10 +38,13 @@ param(
     [switch]$SkipStageB,
     [switch]$ForceExportGguf,
     [switch]$EvalOnly,
+    [switch]$Round2,
     [int]$LockWaitMinutes = 15
 )
 
 $ErrorActionPreference = "Stop"
+if ($Round2 -and $EvalOnly) { throw "-Round2 and -EvalOnly are mutually exclusive (Round2 trains, EvalOnly never does)." }
+if ($Round2) { $TrainQLoRA = $true }  # Round 2 is a training run
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $PyExe = "C:\Users\Nkara\bedrock-forge-2\.venv\Scripts\python.exe"
 if (-not (Test-Path $PyExe)) {
@@ -151,6 +156,20 @@ try {
     & $PyExe -m mule_protocol.smelt --replay
     if ($LASTEXITCODE -ne 0) { throw "mule_protocol.smelt failed ($LASTEXITCODE)" }
 
+    if ($Round2) {
+        # Canonical Round 2 curriculum: export (counterfactual pool preserved) -> mutate -> export with the 60/40 mix.
+        Write-Host "[Round 2] 1/3 export_bench (preserving counterfactuals)..." -ForegroundColor Cyan
+        & $PyExe -m mule_protocol.export_bench
+        if ($LASTEXITCODE -ne 0) { throw "export_bench (round 2, step 1) failed ($LASTEXITCODE)" }
+        Write-Host "[Round 2] 2/3 mutate_spatial --engine bedrock --render-som --crop-to-locus..." -ForegroundColor Cyan
+        & $PyExe -m mule_protocol.mutate_spatial --engine bedrock --render-som --crop-to-locus
+        if ($LASTEXITCODE -ne 0) { throw "mutate_spatial (round 2, step 2) failed ($LASTEXITCODE)" }
+        Write-Host "[Round 2] 3/3 export_bench --round2-mix (60% real / 40% counterfactual, mean-1.0 weights)..." -ForegroundColor Cyan
+        & $PyExe -m mule_protocol.export_bench --round2-mix
+        if ($LASTEXITCODE -ne 0) { throw "export_bench --round2-mix failed ($LASTEXITCODE)" }
+        if (-not (Test-Path (Join-Path $RepoRoot "data\pure_steel_round2_mix.jsonl"))) { throw "pure_steel_round2_mix.jsonl was not written" }
+        $env:MULE_ROUND2 = "1"
+    } else {
     Write-Host "[Smelt Mode] Running Bedrock Counterfactual Spatial Mutator (--render-som)..." -ForegroundColor Cyan
     & $PyExe -m mule_protocol.mutate_spatial --engine bedrock --render-som
     if ($LASTEXITCODE -ne 0) { throw "mule_protocol.mutate_spatial failed ($LASTEXITCODE)" }
@@ -160,6 +179,7 @@ try {
     if ($IncludeThought) { $exportArgs += "--include-thought" }
     & $PyExe @exportArgs
     if ($LASTEXITCODE -ne 0) { throw "mule_protocol.export_bench failed ($LASTEXITCODE)" }
+    }
 
     if ($TrainQLoRA) {
         Assert-FreeSpace "before Stage A"
@@ -214,6 +234,8 @@ OUT = 'data/qwen-forge-v1'
 SEQ = 2048
 MAX_STEPS = int(os.environ.get('MULE_MAX_STEPS', '0'))
 MS = MAX_STEPS if MAX_STEPS > 0 else -1
+ROUND2 = os.environ.get('MULE_ROUND2') == '1'
+MIX = 'data/pure_steel_round2_mix.jsonl'  # Round 2: 60% real / 40% counterfactual, repeats carry priority, weight mean 1.0
 
 def drop_ref(m):
     # trl adds a 'ref' LoRA adapter per DPOTrainer when ref_model=None; remove it so the next phase can add its own.
@@ -233,10 +255,12 @@ def holdout_ids():
 HELD = holdout_ids()
 print('STAGE_A_HOLDOUT_EXCLUDED', len(HELD))
 
-def load_train(path, cols):
+def load_train(path, cols, syntax=None):
     ds = load_dataset('json', data_files=path, split='train')
     if HELD:
         ds = ds.filter(lambda r: r['id'] not in HELD)
+    if syntax is not None:  # Round 2 mix: L1_SYNTAX rows feed the beta 0.1 phase, everything else the beta 0.2 phase
+        ds = ds.filter(lambda r: (r['layer'] == 'L1_SYNTAX') == syntax)
     return ds.select_columns(cols)
 
 def has_rows(p):
@@ -245,7 +269,7 @@ def has_rows(p):
 def common(**kw):
     base = dict(per_device_train_batch_size=1, gradient_accumulation_steps=8, optim='paged_adamw_8bit',
                 max_steps=MS, bf16=True, fp16=False, logging_steps=1, save_strategy='no', report_to='none',
-                max_length=SEQ, seed=3407)
+                max_length=SEQ, seed=3407, max_grad_norm=0.5)  # 0.5: big multi-bone geo diffs must not spike LoRA grads
     base.update(kw)
     return base
 
@@ -260,8 +284,8 @@ if has_rows('data/pure_steel_sft.jsonl'):
         output_dir=OUT + '/_runs/sft', dataset_text_field='qwen_chatml', num_train_epochs=1, learning_rate=2e-4, **common())).train()
     free_gpu()
 
-if has_rows('data/pure_steel_dpo_syntax.jsonl'):
-    ds = load_train('data/pure_steel_dpo_syntax.jsonl', ['prompt', 'chosen', 'rejected'])
+if has_rows(MIX if ROUND2 else 'data/pure_steel_dpo_syntax.jsonl'):
+    ds = load_train(MIX if ROUND2 else 'data/pure_steel_dpo_syntax.jsonl', ['prompt', 'chosen', 'rejected'], True if ROUND2 else None)
     tr = DPOTrainer(model=model, ref_model=None, processing_class=tokenizer, train_dataset=ds, args=DPOConfig(
         output_dir=OUT + '/_runs/dpo_syntax', beta=0.1, num_train_epochs=1, learning_rate=5e-5, **common()))
     tr.train()
@@ -269,8 +293,8 @@ if has_rows('data/pure_steel_dpo_syntax.jsonl'):
     drop_ref(model)
     free_gpu()
 
-if has_rows('data/pure_steel_dpo_gates.jsonl'):
-    ds = load_train('data/pure_steel_dpo_gates.jsonl', ['prompt', 'chosen', 'rejected'])
+if has_rows(MIX if ROUND2 else 'data/pure_steel_dpo_gates.jsonl'):
+    ds = load_train(MIX if ROUND2 else 'data/pure_steel_dpo_gates.jsonl', ['prompt', 'chosen', 'rejected'], False if ROUND2 else None)
     tr = DPOTrainer(model=model, ref_model=None, processing_class=tokenizer, train_dataset=ds, args=DPOConfig(
         output_dir=OUT + '/_runs/dpo_gates', beta=0.2, num_train_epochs=2, learning_rate=3e-5, **common()))
     tr.train()
@@ -388,7 +412,7 @@ if src.is_file() and src.stat().st_size > 0:
             optim='paged_adamw_8bit', num_train_epochs=2, max_steps=(MAX_STEPS if MAX_STEPS > 0 else -1),
             learning_rate=1e-4, bf16=True, fp16=False, logging_steps=1, save_strategy='no', report_to='none',
             remove_unused_columns=False, dataset_text_field='', dataset_kwargs={'skip_prepare_dataset': True},
-            max_length=2048, seed=3407)).train()
+            max_length=2048, seed=3407, max_grad_norm=0.5)).train()
     model.save_pretrained(OUT)
     tokenizer.save_pretrained(OUT)
     print('STAGE_B_SAVED', OUT)

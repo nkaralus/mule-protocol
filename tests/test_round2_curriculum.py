@@ -93,7 +93,7 @@ def test_flagship_2x_and_canary_veto(tmp_path: Path) -> None:
 
 def _cf(i: int, code: str = "AABB_INTERSECTION") -> dict:
     return {"id": f"mut-{i}", "source": "counterfactual_mutator", "error_code": code, "prompt": "p",
-            "chosen": "{}", "rejected": "{}"}
+            "chosen": "{}", "rejected": json.dumps({"i": i})}
 
 
 def test_build_round2_mix_is_60_40_and_deterministic() -> None:
@@ -118,9 +118,10 @@ def test_round2_mix_cli_weights_counterfactuals_by_miss_rate(tmp_path: Path) -> 
     res = export_bench.export_all(db, out, routing_path=_routing(tmp_path), round2_mix=True)
     assert res["counterfactual_pool"] == 4
     mix = [json.loads(l) for l in (out / "pure_steel_round2_mix.jsonl").read_text(encoding="utf-8").splitlines()]
-    real = [r for r in mix if r["mix_source"] == "real_pure_steel"]
-    cf = [r for r in mix if r["mix_source"] == "counterfactual_mutator"]
+    uniq = {r["id"]: r["mix_source"] for r in mix}  # repeats carry priority; the unique split is what stays 60/40
+    real = [i for i, m in uniq.items() if m == "real_pure_steel"]
+    cf = [i for i, m in uniq.items() if m == "counterfactual_mutator"]
     assert len(real) + len(cf) == res["round2_mix_count"] and len(real) == 6 and len(cf) == 4  # 4 mutator pairs -> 6 real: exactly 60/40
     assert res["round2_real_share"] == 0.6
-    assert all(r["curriculum_weight"] == 2.0 for r in cf)
+    assert all(r["curriculum_weight"] == 2.0 for r in mix if r["mix_source"] == "counterfactual_mutator")
     assert export_bench.main(["--db", str(db), "--out-dir", str(tmp_path / "o2"), "--round2-mix"]) == 0
