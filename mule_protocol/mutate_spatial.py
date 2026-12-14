@@ -245,6 +245,7 @@ def generate_mutations_for_geo(
     spatial_multipliers: Optional[Dict[str, float]] = None,
     render_som: bool = False,
     som_dir: Optional[Path] = None,
+    crop_to_locus: bool = False,
 ) -> List[Dict[str, Any]]:
     """Generate and gate-proof 4x-5x counterfactual DPO pairs for a single golden .geo.json."""
     geos = model.get("minecraft:geometry") or []
@@ -403,6 +404,7 @@ def generate_mutations_for_geo(
             expected_bound="valid Bedrock geometry",
         )
         mut_som_path = ""
+        mut_zoom_path = ""
         if render_som and clean_som_path:
             try:
                 from bedrock_forge_2 import render as bf2_render
@@ -410,8 +412,21 @@ def generate_mutations_for_geo(
                 mpath = sdir / f"mut-{tkt.ticket_id}_mutated.png"
                 bf2_render.render_sheet(mutated, mpath)
                 mut_som_path = str(mpath)
+                if crop_to_locus and mpath.is_file():
+                    from PIL import Image
+                    with Image.open(mpath) as sim:
+                        w, h = sim.size
+                        # Crop center of FRONT quadrant (top-left half) for high-res Gemma 4 E2B defect zoom
+                        qw, qh = max(64, w // 2), max(64, h // 2)
+                        cw, ch = max(32, qw // 2), max(32, qh // 2)
+                        cx, cy = qw // 2, qh // 2
+                        box = (max(0, cx - cw // 2), max(0, cy - ch // 2), min(qw, cx + cw // 2), min(qh, cy + ch // 2))
+                        zpath = sdir / f"mut-{tkt.ticket_id}_zoom.png"
+                        sim.crop(box).resize((320, 320), Image.NEAREST).save(zpath, format="PNG")
+                        mut_zoom_path = str(zpath)
             except Exception:
                 mut_som_path = ""
+                mut_zoom_path = ""
         prompt = build_messages(
             f"Fix {code} in {target_file}: {detail}"[:480],
             frame_id="0x2001",
@@ -439,6 +454,8 @@ def generate_mutations_for_geo(
         if clean_som_path and mut_som_path:
             rec["clean_som_image"] = clean_som_path
             rec["mutated_som_image"] = mut_som_path
+        if mut_zoom_path:
+            rec["mutated_zoom_image"] = mut_zoom_path
         accepted.append(rec)
     return accepted
 
@@ -450,6 +467,7 @@ def mutate_bedrock_corpus(
     out_path: Optional[Path] = None,
     render_som: bool = False,
     som_dir: Optional[Path] = None,
+    crop_to_locus: bool = False,
 ) -> Dict[str, Any]:
     """Discover golden Bedrock .geo.json models, generate counterfactual mutations, and append to pure_steel_dpo_gates.jsonl."""
     mults = latest_spatial_multipliers(db_path)
@@ -486,6 +504,7 @@ def mutate_bedrock_corpus(
                 spatial_multipliers=mults,
                 render_som=render_som,
                 som_dir=som_dir,
+                crop_to_locus=crop_to_locus or render_som,
             )
         )
 
@@ -521,6 +540,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--projects-root", default="")
     parser.add_argument("--out", default="")
     parser.add_argument("--render-som", action="store_true", help="Render 2x2 SoM PNGs for clean & mutated rigs.")
+    parser.add_argument("--crop-to-locus", action="store_true", help="Render zoomed-in close-up defect panels.")
     args = parser.parse_args(argv)
 
     res = mutate_bedrock_corpus(
