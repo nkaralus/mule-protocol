@@ -10,8 +10,18 @@
   4. Re-indexes RAG 2 (`tools/index_rag2_topology.py`) and restarts `rag2_server.py` in Forge Mode.
 .PARAMETER MaxSteps
   When > 0, caps every trainer (Stage A SFT/DPO, optional GRPO, Stage B vision) at that many steps: a pre-flight smoke check. GGUF export is skipped.
+.PARAMETER VisionModel
+  Stage B base model (default Gemma 4 E2B 4-bit: fits 12 GB VRAM / 16 GB RAM; E4B needs ~12 GB free host RAM to offload).
+.PARAMETER SkipStageB
+  Train / eval / export only Stage A (Qwen).
+.PARAMETER EvalOnly
+  No training. Stops RAG 2 / llama-server to free host RAM, runs eval_adapter.py on the ALREADY-SAVED adapters (Stage A data/qwen-forge-v1 holdout+canary, Stage B data/gemma4-inspector-v1 blind 2x2 SoM vision), exports GGUFs (add -ForceExportGguf to export even when an eval did not promote), updates data/active_models.json and restarts RAG 2. Run it from a standalone terminal, not a background shell.
+.PARAMETER ForceExportGguf
+  Export GGUF for adapters even when eval_adapter did not promote them or MaxSteps > 0 (smoke checks only).
+.PARAMETER LockWaitMinutes
+  Max minutes to wait for harvest_addon.py / shop_floor.py to stop writing the RAG 2 SQLite DB before failing cleanly.
 .PARAMETER ExportGguf
-  After eval_adapter promotes an adapter, export it to Q4_K_M + Q8_0 GGUF under models\gguf\ (default true; skipped when MaxSteps > 0).
+  After eval_adapter promotes an adapter, export it to GGUF (Q4_K_M for qwen, Q8_0 for gemma; pre-built llama-quantize.exe, no CMake) under models\gguf\ (default true; skipped when MaxSteps > 0).
 #>
 param(
     [switch]$TrainQLoRA,
@@ -21,7 +31,12 @@ param(
     [switch]$IncludeThought,
     [bool]$RestartRag2 = $true,
     [int]$MaxSteps = 0,
-    [bool]$ExportGguf = $true
+    [bool]$ExportGguf = $true,
+    [string]$VisionModel = "unsloth/gemma-4-E2B-it-unsloth-bnb-4bit",
+    [switch]$SkipStageB,
+    [switch]$ForceExportGguf,
+    [switch]$EvalOnly,
+    [int]$LockWaitMinutes = 15
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,8 +47,43 @@ if (-not (Test-Path $PyExe)) {
 }
 # Training / eval interpreter: dedicated CUDA + Unsloth venv (torch cu128, unsloth, trl, datasets, peft, bitsandbytes).
 $TrainPy = Join-Path $RepoRoot ".venv-train\Scripts\python.exe"
-if ($TrainQLoRA -and -not (Test-Path $TrainPy)) {
+if (($TrainQLoRA -or $EvalOnly) -and -not (Test-Path $TrainPy)) {
     throw "Training venv missing: $TrainPy (create it with CUDA torch + unsloth + trl + datasets)"
+}
+
+# SQLite lock guard: never start while a harvest / shop-floor writer owns the RAG 2 database.
+function Get-DbWriters {
+    Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" | Where-Object {
+        $_.CommandLine -match "harvest_addon\.py|shop_floor\.py" -and $_.ProcessId -ne $PID
+    }
+}
+$lockDeadline = (Get-Date).AddMinutes($LockWaitMinutes)
+while ($true) {
+    $writers = @(Get-DbWriters)
+    if ($writers.Count -eq 0) { break }
+    if ((Get-Date) -gt $lockDeadline) {
+        throw "RAG 2 DB writers still running after $LockWaitMinutes min (PIDs: $(($writers | ForEach-Object ProcessId) -join ', ')); refusing to smelt over them."
+    }
+    Write-Host "[Smelt Mode] Waiting for DB writers to finish (PIDs: $(($writers | ForEach-Object ProcessId) -join ', '))..." -ForegroundColor DarkYellow
+    Start-Sleep -Seconds 15
+}
+
+# Disk guard: abort rather than fill C: (model merges / GGUF intermediates are tens of GB).
+$MinFreeGB = 45
+function Assert-FreeSpace([string]$Where) {
+    $free = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
+    if ($free -lt $MinFreeGB) { throw "DISK GUARD ($Where): only $free GB free on C:, need >= $MinFreeGB GB. Aborting before any training/export." }
+    Write-Host "[Disk] $Where : $free GB free on C: (min $MinFreeGB)" -ForegroundColor DarkGray
+}
+
+function Set-ActiveModel([string]$Key, [string]$Adapter, [string]$GgufDir, [bool]$Promoted) {
+    $path = Join-Path $RepoRoot "data\active_models.json"
+    $doc = @{}
+    if (Test-Path $path) { try { $doc = Get-Content $path -Raw | ConvertFrom-Json -ErrorAction Stop | ForEach-Object { $h = @{}; $_.PSObject.Properties | ForEach-Object { $h[$_.Name] = $_.Value }; $h } } catch { $doc = @{} } }
+    $gguf = @(Get-ChildItem (Join-Path $RepoRoot $GgufDir) -Filter *.gguf -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $doc[$Key] = [ordered]@{ adapter = (Join-Path $RepoRoot $Adapter); gguf = $gguf; promoted = $Promoted; updated = (Get-Date).ToString("o") }
+    $doc | ConvertTo-Json -Depth 6 | Set-Content -Path $path -Encoding utf8
+    Write-Host "[Active] $Key -> $($gguf -join ', ') (promoted=$Promoted)" -ForegroundColor Cyan
 }
 
 Write-Host "[Smelt Mode] Stopping active RAG 2 / MCP / llama-server processes to free 16 GB System RAM..." -ForegroundColor Cyan
@@ -46,6 +96,57 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='llama-server.e
 
 Push-Location $RepoRoot
 try {
+    if ($EvalOnly) {
+        # Zero-retrain recovery: evaluate + export adapters that are already on disk. RAG 2 / llama-server were stopped above.
+        Assert-FreeSpace "EvalOnly start"
+        $qwenAdapter = "data/qwen-forge-v1"; $gemmaAdapter = "data/gemma4-inspector-v1"
+        foreach ($a in @($qwenAdapter, $(if (-not $SkipStageB) { $gemmaAdapter }))) {
+            if ($a -and -not (Test-Path (Join-Path $RepoRoot "$a\adapter_model.safetensors"))) { throw "EvalOnly: saved adapter missing: $a\adapter_model.safetensors (train first)" }
+        }
+        $env:PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True"; $env:TOKENIZERS_PARALLELISM = "false"; $env:PYTHONUNBUFFERED = "1"
+        function Wait-GpuIdle([int]$BelowMiB = 1500) {
+            for ($i = 0; $i -lt 30; $i++) {
+                $used = [int](& nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
+                if ($used -lt $BelowMiB) { return }
+                Start-Sleep -Seconds 2
+            }
+        }
+        Wait-GpuIdle
+        Write-Host "[EvalOnly] Stage A eval on $qwenAdapter (holdout + canary)..." -ForegroundColor Cyan
+        & $TrainPy -m mule_protocol.eval_adapter --prod current_prod_adapter --cand $qwenAdapter
+        $evalA = $LASTEXITCODE
+        if ($evalA -notin 0, 2) { throw "eval_adapter crashed for Stage A ($evalA)" }
+        $stageAApproved = ($evalA -eq 0)
+        Wait-GpuIdle
+        $stageBApproved = $false
+        if (-not $SkipStageB) {
+            Write-Host "[EvalOnly] Stage B blind 2x2 SoM vision eval on $gemmaAdapter..." -ForegroundColor Cyan
+            & $TrainPy -m mule_protocol.eval_adapter --mode vision --vision-path data/pure_steel_vision_sft.jsonl --adapter $gemmaAdapter
+            $evalB = $LASTEXITCODE
+            if ($evalB -notin 0, 2) { throw "Stage B Vision eval failed ($evalB)" }
+            $stageBApproved = ($evalB -eq 0)
+            Wait-GpuIdle
+        }
+        if ($ExportGguf) {
+            New-Item -ItemType Directory -Force (Join-Path $RepoRoot "models\gguf") | Out-Null
+            foreach ($job in @(
+                @{ Ok = ($stageAApproved -or $ForceExportGguf); Key = "qwen"; Kind = "text"; Dir = $qwenAdapter; Out = "models/gguf/qwen-forge-v1"; Quant = "Q4_K_M"; Promoted = $stageAApproved },
+                @{ Ok = ((-not $SkipStageB) -and ($stageBApproved -or $ForceExportGguf)); Key = "gemma_inspector"; Kind = "vision"; Dir = $gemmaAdapter; Out = "models/gguf/gemma4-inspector-v1"; Quant = "Q8_0"; Promoted = $stageBApproved })) {
+                if (-not $job.Ok) { Write-Host "[GGUF] skipping $($job.Out): adapter not promoted (use -ForceExportGguf)." -ForegroundColor DarkYellow; continue }
+                Assert-FreeSpace "before GGUF export $($job.Out)"
+                Write-Host "[GGUF] $($job.Dir) -> $($job.Out) ($($job.Quant), pre-built llama-quantize.exe, no CMake)..." -ForegroundColor Cyan
+                & $TrainPy scripts/export_gguf.py $job.Kind $job.Dir $job.Out $job.Quant
+                if ($LASTEXITCODE -ne 0) { Write-Warning "GGUF export failed for $($job.Dir) ($LASTEXITCODE); adapter is intact."; continue }
+                Set-ActiveModel $job.Key $job.Dir $job.Out ([bool]$job.Promoted)
+                Wait-GpuIdle
+            }
+        }
+        Write-Host "[Forge Mode] Re-indexing RAG 2..." -ForegroundColor Green
+        & $PyExe tools/index_rag2_topology.py
+        Write-Host "[EvalOnly] done. Stage A promoted=$stageAApproved, Stage B promoted=$stageBApproved. Scorecard: adapter_eval_telemetry in data/system_topology_rag.sqlite." -ForegroundColor Green
+        return  # the finally block below restarts RAG 2 and prints free disk
+    }
+
     Write-Host "[Smelt Mode] Running Tier 2 Smelter + Offline Replay Crucible..." -ForegroundColor Cyan
     & $PyExe -m mule_protocol.smelt --replay
     if ($LASTEXITCODE -ne 0) { throw "mule_protocol.smelt failed ($LASTEXITCODE)" }
@@ -61,15 +162,17 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "mule_protocol.export_bench failed ($LASTEXITCODE)" }
 
     if ($TrainQLoRA) {
+        Assert-FreeSpace "before Stage A"
         # Python training code lives in single-quoted here-strings: no PowerShell interpolation, and NO double
         # quotes inside (PS 5.1 strips them when passing -c). Parameters travel through environment variables.
         $env:MULE_MAX_STEPS = "$MaxSteps"
+        $env:MULE_VISION_MODEL = $VisionModel
         $env:PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True"
         $env:TOKENIZERS_PARALLELISM = "false"
         $env:PYTHONUNBUFFERED = "1"
         if ($MaxSteps -gt 0) {
-            Write-Host "[Smelt Mode] PRE-FLIGHT: every trainer capped at max_steps=$MaxSteps; GGUF export skipped." -ForegroundColor Magenta
-            $ExportGguf = $false
+            Write-Host "[Smelt Mode] PRE-FLIGHT: every trainer capped at max_steps=$MaxSteps." -ForegroundColor Magenta
+            if (-not $ForceExportGguf) { Write-Host "  GGUF export skipped (pass -ForceExportGguf to test it)." -ForegroundColor Magenta; $ExportGguf = $false }
         }
 
         function Show-GpuMemory([string]$Tag) {
@@ -98,7 +201,7 @@ def free_gpu():
         Show-GpuMemory "before Stage A"
         Write-Host "[Stage A] Launching Qwen 2.5 Coder 4-bit QLoRA (qwen-forge-v1)..." -ForegroundColor Yellow
         $stageACode = @'
-import gc, os
+import gc, json, os
 import unsloth  # must be imported before trl / transformers
 from unsloth import FastLanguageModel
 import torch
@@ -121,6 +224,21 @@ def drop_ref(m):
     except Exception as e:
         print('drop_ref warning:', e)
 
+def holdout_ids():
+    p = Path('data/eval_holdout.jsonl')
+    if not p.is_file():
+        return set()
+    return {json.loads(l).get('id') for l in p.read_text(encoding='utf-8').splitlines() if l.strip()}
+
+HELD = holdout_ids()
+print('STAGE_A_HOLDOUT_EXCLUDED', len(HELD))
+
+def load_train(path, cols):
+    ds = load_dataset('json', data_files=path, split='train')
+    if HELD:
+        ds = ds.filter(lambda r: r['id'] not in HELD)
+    return ds.select_columns(cols)
+
 def has_rows(p):
     return Path(p).is_file() and Path(p).stat().st_size > 0
 
@@ -137,13 +255,13 @@ model = FastLanguageModel.get_peft_model(model, r=16, lora_alpha=32, lora_dropou
     use_gradient_checkpointing='unsloth', random_state=3407)
 
 if has_rows('data/pure_steel_sft.jsonl'):
-    ds = load_dataset('json', data_files='data/pure_steel_sft.jsonl', split='train').select_columns(['qwen_chatml'])
+    ds = load_train('data/pure_steel_sft.jsonl', ['qwen_chatml'])
     SFTTrainer(model=model, processing_class=tokenizer, train_dataset=ds, args=SFTConfig(
         output_dir=OUT + '/_runs/sft', dataset_text_field='qwen_chatml', num_train_epochs=1, learning_rate=2e-4, **common())).train()
     free_gpu()
 
 if has_rows('data/pure_steel_dpo_syntax.jsonl'):
-    ds = load_dataset('json', data_files='data/pure_steel_dpo_syntax.jsonl', split='train').select_columns(['prompt', 'chosen', 'rejected'])
+    ds = load_train('data/pure_steel_dpo_syntax.jsonl', ['prompt', 'chosen', 'rejected'])
     tr = DPOTrainer(model=model, ref_model=None, processing_class=tokenizer, train_dataset=ds, args=DPOConfig(
         output_dir=OUT + '/_runs/dpo_syntax', beta=0.1, num_train_epochs=1, learning_rate=5e-5, **common()))
     tr.train()
@@ -152,7 +270,7 @@ if has_rows('data/pure_steel_dpo_syntax.jsonl'):
     free_gpu()
 
 if has_rows('data/pure_steel_dpo_gates.jsonl'):
-    ds = load_dataset('json', data_files='data/pure_steel_dpo_gates.jsonl', split='train').select_columns(['prompt', 'chosen', 'rejected'])
+    ds = load_train('data/pure_steel_dpo_gates.jsonl', ['prompt', 'chosen', 'rejected'])
     tr = DPOTrainer(model=model, ref_model=None, processing_class=tokenizer, train_dataset=ds, args=DPOConfig(
         output_dir=OUT + '/_runs/dpo_gates', beta=0.2, num_train_epochs=2, learning_rate=3e-5, **common()))
     tr.train()
@@ -227,7 +345,9 @@ free_gpu()
         Wait-GpuRelease
         Show-GpuMemory "between stages"
 
-        Write-Host "[Stage B] Launching Gemma 4 E4B Vision Inspector QLoRA (gemma4-inspector-v1)..." -ForegroundColor Yellow
+        if ($SkipStageB) { Write-Host "[Stage B] skipped (-SkipStageB)." -ForegroundColor DarkYellow } else {
+        if (-not $SkipStageB) { Assert-FreeSpace "before Stage B" }
+        Write-Host "[Stage B] Launching Gemma 4 Vision Inspector QLoRA on $VisionModel (gemma4-inspector-v1)..." -ForegroundColor Yellow
         $stageBCode = @'
 import gc, json, os
 import unsloth
@@ -257,7 +377,7 @@ if src.is_file() and src.stat().st_size > 0:
             {'role': 'user', 'content': [{'type': 'image', 'image': img}, {'type': 'text', 'text': user}]},
             {'role': 'assistant', 'content': [{'type': 'text', 'text': ans}]}]})
     print('STAGE_B_ROWS', len(convs), 'of', len(rows), 'held out', len(rows) - len(train_rows))
-    model, tokenizer = FastVisionModel.from_pretrained('unsloth/gemma-4-E4B-it-bnb-4bit', load_in_4bit=True, use_gradient_checkpointing='unsloth')
+    model, tokenizer = FastVisionModel.from_pretrained(os.environ['MULE_VISION_MODEL'], load_in_4bit=True, use_gradient_checkpointing='unsloth')
     model = FastVisionModel.get_peft_model(model, finetune_vision_layers=True, finetune_language_layers=True,
         finetune_attention_modules=True, finetune_mlp_modules=True, r=16, lora_alpha=32, lora_dropout=0, bias='none',
         random_state=3407, use_gradient_checkpointing='unsloth')
@@ -281,33 +401,25 @@ if src.is_file() and src.stat().st_size > 0:
         Show-GpuMemory "after Stage B"
 
         Write-Host "[Stage B Eval] Running eval_adapter.py --mode vision..." -ForegroundColor Cyan
-        & $TrainPy -m mule_protocol.eval_adapter --mode vision --vision-path data/pure_steel_vision_sft.jsonl
-        if ($LASTEXITCODE -ne 0) { throw "Stage B Vision eval failed ($LASTEXITCODE)" }
-        $stageBApproved = $true
+        & $TrainPy -m mule_protocol.eval_adapter --mode vision --vision-path data/pure_steel_vision_sft.jsonl --adapter data/gemma4-inspector-v1
+        $evalB = $LASTEXITCODE
+        if ($evalB -eq 0) { $stageBApproved = $true }
+        elseif ($evalB -eq 2) { Write-Warning "Stage B adapter NOT promoted by eval_adapter (tuned < base on defect_code_accuracy); skipping its GGUF export." }
+        else { throw "Stage B Vision eval failed ($evalB)" }
+        }
 
         if ($ExportGguf) {
             $ggufRoot = Join-Path $RepoRoot "models\gguf"
             New-Item -ItemType Directory -Force $ggufRoot | Out-Null
-            $ggufCode = @'
-import sys
-import unsloth
-kind, adapter, out = sys.argv[1], sys.argv[2], sys.argv[3]
-if kind == 'vision':
-    from unsloth import FastVisionModel as M
-    model, tok = M.from_pretrained(adapter, load_in_4bit=True)
-else:
-    from unsloth import FastLanguageModel as M
-    model, tok = M.from_pretrained(adapter, max_seq_length=2048, load_in_4bit=True, dtype=None)
-model.save_pretrained_gguf(out, tok, quantization_method=['q4_k_m', 'q8_0'])
-print('GGUF_EXPORTED', out)
-'@
             foreach ($job in @(
-                @{ Ok = $stageAApproved; Kind = "text";   Dir = "data/qwen-forge-v1";       Out = "models/gguf/qwen-forge-v1" },
-                @{ Ok = $stageBApproved; Kind = "vision"; Dir = "data/gemma4-inspector-v1"; Out = "models/gguf/gemma4-inspector-v1" })) {
+                @{ Ok = ($stageAApproved -or $ForceExportGguf); Kind = "text";   Dir = "data/qwen-forge-v1";       Out = "models/gguf/qwen-forge-v1"; Quant = "Q4_K_M" },
+                @{ Ok = (($stageBApproved -or $ForceExportGguf) -and -not $SkipStageB); Kind = "vision"; Dir = "data/gemma4-inspector-v1"; Out = "models/gguf/gemma4-inspector-v1"; Quant = "Q8_0" })) {
                 if (-not $job.Ok) { Write-Host "[GGUF] skipping $($job.Out): adapter not promoted." -ForegroundColor DarkYellow; continue }
-                Write-Host "[GGUF] Exporting $($job.Dir) -> $($job.Out) (Q4_K_M + Q8_0)..." -ForegroundColor Cyan
-                & $TrainPy -c $ggufCode $job.Kind $job.Dir $job.Out
+                Assert-FreeSpace "before GGUF export $($job.Out)"
+                Write-Host "[GGUF] Exporting $($job.Dir) -> $($job.Out) (f16 -> $($job.Quant) via pre-built llama-quantize.exe, no CMake)..." -ForegroundColor Cyan
+                & $TrainPy scripts/export_gguf.py $job.Kind $job.Dir $job.Out $job.Quant
                 if ($LASTEXITCODE -ne 0) { Write-Warning "GGUF export failed for $($job.Dir) ($LASTEXITCODE); adapter is intact." }
+                else { Set-ActiveModel $(if ($job.Kind -eq "text") { "qwen" } else { "gemma_inspector" }) $job.Dir $job.Out ([bool]$job.Ok) }
                 Wait-GpuRelease
             }
         }
@@ -319,6 +431,7 @@ print('GGUF_EXPORTED', out)
 
 }
 finally {
+    Write-Host ("[Disk] End of smelt: {0} GB free on C:" -f [math]::Round((Get-PSDrive C).Free / 1GB, 1)) -ForegroundColor Cyan
     if ($RestartRag2) {
         Write-Host "[Forge Mode] Restarting RAG 2 server on 127.0.0.1:8768..." -ForegroundColor Green
         Start-Process -FilePath $PyExe -ArgumentList "bridge/rag2_server.py" -WorkingDirectory $RepoRoot -WindowStyle Hidden

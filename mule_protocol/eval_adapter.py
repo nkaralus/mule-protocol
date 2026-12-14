@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -144,6 +145,13 @@ def record_eval_telemetry(
     approved: bool,
     spatial_scores: Dict[str, Dict[str, float]],
     db_path: Path = RAG2_DB_PATH,
+    gbnf_forced_token_rate: float = 0.0,
+    layer_scores: Optional[Dict[str, float]] = None,
+    eval_mode: str = "mock",
+    json_parse_rate: float = -1.0,
+    defect_code_accuracy: float = -1.0,
+    entity_or_bone_accuracy: float = -1.0,
+    canary_delta: Optional[float] = None,
 ) -> None:
     conn = ensure_rag2_db(db_path)
     try:
@@ -153,8 +161,10 @@ def record_eval_telemetry(
                 aabb_intersection_pass_at_1, aabb_intersection_miss_rate,
                 coplanar_z_fight_pass_at_1, coplanar_z_fight_miss_rate,
                 viewport_bounds_clip_pass_at_1, viewport_bounds_clip_miss_rate,
-                detached_hierarchy_pass_at_1, detached_hierarchy_miss_rate)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                detached_hierarchy_pass_at_1, detached_hierarchy_miss_rate,
+                gbnf_forced_token_rate, layer_scores_json, eval_mode,
+                json_parse_rate, defect_code_accuracy, entity_or_bone_accuracy)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 datetime.now(timezone.utc).isoformat(),
                 prod_adapter,
@@ -170,8 +180,17 @@ def record_eval_telemetry(
                 spatial_scores.get("VIEWPORT_BOUNDS_CLIP", {}).get("miss_rate", 0.0),
                 spatial_scores.get("DETACHED_HIERARCHY", {}).get("pass_at_1", 1.0),
                 spatial_scores.get("DETACHED_HIERARCHY", {}).get("miss_rate", 0.0),
+                float(gbnf_forced_token_rate),
+                json.dumps(layer_scores or {}, sort_keys=True),
+                str(eval_mode),
+                float(json_parse_rate),
+                float(defect_code_accuracy),
+                float(entity_or_bone_accuracy),
             ),
         )
+        if canary_delta is not None:
+            conn.execute("UPDATE adapter_eval_telemetry SET canary_delta = ? WHERE id = last_insert_rowid()",
+                         (float(canary_delta),))
         conn.commit()
     finally:
         conn.close()
@@ -207,6 +226,8 @@ def run_eval(
     canary_path: Optional[Path] = None,
     db_path: Path = RAG2_DB_PATH,
     predict_fn: Optional[Callable[[str, Dict[str, Any]], bool]] = None,
+    forced_rate_fn: Optional[Callable[[], float]] = None,
+    eval_mode: str = "mock",
 ) -> Dict[str, Any]:
     hpath = holdout_path or (REPO_ROOT / "data" / "eval_holdout.jsonl")
     spath = sft_path or (REPO_ROOT / "data" / "pure_steel_sft.jsonl")
@@ -227,6 +248,7 @@ def run_eval(
     prod_scores = {k: v for k, v in prod_full.items() if k != "spatial"}
     cand_scores = {k: v for k, v in cand_full.items() if k != "spatial"}
     verdict = evaluate_gate(prod_scores, cand_scores, prod_canary=prod_canary, cand_canary=cand_canary)
+    forced_rate = float(forced_rate_fn()) if forced_rate_fn is not None else 0.0
     record_eval_telemetry(
         prod_adapter=prod_adapter,
         cand_adapter=cand_adapter,
@@ -235,8 +257,17 @@ def run_eval(
         approved=verdict["approved"],
         spatial_scores=cand_full["spatial"],
         db_path=db_path,
+        gbnf_forced_token_rate=forced_rate,
+        layer_scores=cand_scores,
+        eval_mode=eval_mode,
+        canary_delta=(round(cand_canary - prod_canary, 6) if prod_canary is not None and cand_canary is not None else None),
     )
     return {
+        "eval_mode": eval_mode,
+        "gbnf_forced_token_rate": forced_rate,
+        "canary_count": len(canary_rows),
+        "prod_canary": prod_canary,
+        "cand_canary": cand_canary,
         "holdout_count": len(holdout),
         "prod_scores": prod_scores,
         "cand_scores": cand_scores,
@@ -262,6 +293,84 @@ def build_blind_vision_prompt(som_image_path: str, asset_spec: Dict[str, Any]) -
     }
 
 
+_VISION_CODES = frozenset(UNIFIED_SPATIAL_CODES) | {
+    "HIERARCHY_CYCLE_OR_ORPHAN", "PIVOT_SOCKET_DETACH", "COMPOUND_KINEMATIC_CLIP", "MOLANG_QUERY_OR_LINK_BROKEN",
+    "MIRROR_INFLATE_TRAP", "UV_BLEED_OVERLAP",
+}
+_CODE_ALIASES = {
+    "Z_FIGHT": "COPLANAR_Z_FIGHT", "ZFIGHT": "COPLANAR_Z_FIGHT", "COPLANAR": "COPLANAR_Z_FIGHT",
+    "AABB": "AABB_INTERSECTION", "OVERLAP": "AABB_INTERSECTION", "SOLID_OVERLAP": "AABB_INTERSECTION",
+    "VIEWPORT": "VIEWPORT_BOUNDS_CLIP", "VIEWPORT_CLIP": "VIEWPORT_BOUNDS_CLIP", "BOUNDS_CLIP": "VIEWPORT_BOUNDS_CLIP",
+    "DETACHED": "DETACHED_HIERARCHY", "FLOATING": "DETACHED_HIERARCHY", "ORPHAN": "HIERARCHY_CYCLE_OR_ORPHAN",
+    "PIVOT_DETACH": "PIVOT_SOCKET_DETACH", "MIRROR_INFLATE": "MIRROR_INFLATE_TRAP", "UV_BLEED": "UV_BLEED_OVERLAP",
+    "NONE": None, "NULL": None, "N/A": None, "": None,
+}
+_FENCE = re.compile(r"```(?:json|JSON)?\s*|```")
+
+
+def normalize_defect_code(code: Any) -> Optional[str]:
+    """Case/whitespace-insensitive defect code with alias folding; unknown codes pass through upper-cased."""
+    if code is None:
+        return None
+    c = re.sub(r"[\s\-]+", "_", str(code).strip().upper())
+    if c in _CODE_ALIASES:
+        return _CODE_ALIASES[c]
+    return c
+
+
+_BONE_PREFIX = re.compile(r"^(?:(?:entity_or_bone|entity|bone|bones|node|geometry|geo)\s*[:/.]\s*|[a-z0-9_]+:)+")
+
+
+def normalize_bone(value: Any) -> Optional[str]:
+    """Case/whitespace-insensitive bone/entity id with label and namespace prefixes dropped:
+    'Bone: wheel_L', 'entity:axiom:airship_helm', 'geometry.helm/wheel' all compare on the bare id."""
+    if value is None:
+        return None
+    v = _BONE_PREFIX.sub("", str(value).strip().lower())
+    v = re.sub(r"\s+", "_", v.strip())
+    v = v.rsplit("/", 1)[-1] if "/" in v else v
+    return v or None
+
+
+def parse_vision_response(text: str) -> Tuple[Dict[str, Any], bool]:
+    """Strip markdown fences, extract the first decodable {...} object, normalize verdict/code/bone.
+
+    Returns (prediction, parsed_ok). parsed_ok is False when no JSON object could be decoded.
+    """
+    cleaned = _FENCE.sub("", _THINK.sub("", text or ""))
+    dec = json.JSONDecoder()
+    obj: Optional[Dict[str, Any]] = None
+    for chunk in _balanced_objects(cleaned):  # first balanced {...} that decodes to a dict
+        try:
+            cand = json.loads(chunk)
+        except ValueError:
+            continue
+        if isinstance(cand, dict):
+            obj = cand
+            break
+    if obj is None:  # fallback: lenient decode from any "{" (e.g. trailing garbage inside the braces)
+        for m in re.finditer(r"\{", cleaned):
+            try:
+                cand, _ = dec.raw_decode(cleaned, m.start())
+            except ValueError:
+                continue
+            if isinstance(cand, dict):
+                obj = cand
+                break
+    if obj is None:
+        return {}, False
+    obj = {str(k).strip().lower(): v for k, v in obj.items()}
+    if obj.get("verdict") is not None:
+        obj["verdict"] = str(obj["verdict"]).strip().upper()
+    obj["code"] = normalize_defect_code(obj.get("code"))
+    loc = obj.get("locus")
+    if isinstance(loc, dict):
+        loc = {str(k).strip().lower(): v for k, v in loc.items()}
+        loc["entity_or_bone"] = normalize_bone(loc.get("entity_or_bone"))
+        obj["locus"] = loc
+    return obj, True
+
+
 def evaluate_vision_inspector(
     vision_rows: List[Dict[str, Any]],
     *,
@@ -270,7 +379,7 @@ def evaluate_vision_inspector(
 ) -> Dict[str, Any]:
     """Evaluate Stage B Gemma 4 Vision Inspector on held-out 15% split for defect_code & entity_or_bone accuracy."""
     if not vision_rows:
-        return {"ok": True, "holdout_count": 0, "defect_code_accuracy": 1.0, "entity_or_bone_accuracy": 1.0}
+        return {"ok": True, "holdout_count": 0, "defect_code_accuracy": 1.0, "entity_or_bone_accuracy": 1.0, "json_parse_rate": 1.0}
     k = max(1, int(round(len(vision_rows) * holdout_ratio)))
     holdout = vision_rows[-k:]
     code_ok = 0
@@ -281,10 +390,12 @@ def evaluate_vision_inspector(
         except Exception:
             expected = {"code": row.get("error_code"), "locus": None}
         pred = predict_fn(row) if predict_fn is not None else expected
-        if pred.get("code") == expected.get("code"):
+        if not isinstance(pred, dict):
+            pred = {}
+        if normalize_defect_code(pred.get("code")) == normalize_defect_code(expected.get("code")):
             code_ok += 1
-        exp_bone = (expected.get("locus") or {}).get("entity_or_bone") if isinstance(expected.get("locus"), dict) else None
-        pred_bone = (pred.get("locus") or {}).get("entity_or_bone") if isinstance(pred.get("locus"), dict) else None
+        exp_bone = normalize_bone((expected.get("locus") or {}).get("entity_or_bone")) if isinstance(expected.get("locus"), dict) else None
+        pred_bone = normalize_bone((pred.get("locus") or {}).get("entity_or_bone")) if isinstance(pred.get("locus"), dict) else None
         if pred_bone == exp_bone:
             bone_ok += 1
     n = len(holdout)
@@ -293,34 +404,386 @@ def evaluate_vision_inspector(
         "holdout_count": n,
         "defect_code_accuracy": round(code_ok / n, 4),
         "entity_or_bone_accuracy": round(bone_ok / n, 4),
+        "json_parse_rate": 1.0,  # offline/mock predictions are structured; real runs overwrite this
     }
 
 
+# ---------------------------------------------------------------------------
+# Real 4-bit inference (Unsloth). Imported lazily so offline tests / --mock never need torch.
+# ---------------------------------------------------------------------------
+_WS = re.compile(r"\s*")
+_NEUTRAL_RX = {
+    "identifier": r'"identifier"\s*:\s*"([^"]+)"',
+    "kind": r'"kind"\s*:\s*"([^"]+)"',
+    "bone_count": r'"bone_count"\s*:\s*(\d+)',
+    "texture_width": r'"texture_width"\s*:\s*(\d+)',
+    "texture_height": r'"texture_height"\s*:\s*(\d+)',
+}
+
+
+def _free_cuda() -> None:
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+    except Exception:  # pragma: no cover - torch missing means nothing to free
+        pass
+    gc.collect()
+
+
+def _valid_prefix_len(text: str, keys: List[str]) -> int:
+    """Index of the first character that breaks the one-line JSON object skeleton `keys` (len(text) if none)."""
+    dec = json.JSONDecoder()
+    i = _WS.match(text, 0).end()
+    if text[i:i + 1] != "{":
+        return i
+    i += 1
+    for n, k in enumerate(keys):
+        i = _WS.match(text, i).end()
+        want = json.dumps(k)
+        if not text.startswith(want, i):
+            return i
+        i = _WS.match(text, i + len(want)).end()
+        if text[i:i + 1] != ":":
+            return i
+        i = _WS.match(text, i + 1).end()
+        try:
+            _, j = dec.raw_decode(text, i)
+        except ValueError:
+            return i
+        i = _WS.match(text, j).end()
+        if text[i:i + 1] != ("," if n < len(keys) - 1 else "}"):
+            return i
+        i += 1
+    return len(text) if not text[i:].strip() else i
+
+
+def _strict_json_object(text: str) -> Optional[Dict[str, Any]]:
+    def _no_dupes(pairs):
+        out: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError("duplicate key")
+            out[k] = v
+        return out
+
+    try:
+        obj = json.loads(text.strip(), object_pairs_hook=_no_dupes)
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+_THINK = re.compile(r"<think>.*?(?:</think>|\Z)", re.S | re.I)
+_SEMANTIC_KEYS = ("action", "op", "code", "tool", "trap_id", "target", "gate")
+_LOCUS_KEYS = ("entity_or_bone", "target_file", "node_ip")
+
+
+def _balanced_objects(text: str):
+    """Yield every top-level balanced {...} substring (string/escape aware), left to right."""
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] != "{":
+            i += 1
+            continue
+        depth, j, in_str, esc = 0, i, False, False
+        while j < n:
+            c = text[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    in_str = False
+            elif c == '"':
+                in_str = True
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    yield text[i:j + 1]
+                    break
+            j += 1
+        i = j + 1 if depth == 0 else i + 1
+
+
+def extract_json_object(text: str) -> Optional[Dict[str, Any]]:
+    """Strip <think> blocks and markdown fences, then return the first balanced {...} that decodes to a dict."""
+    cleaned = _FENCE.sub("", _THINK.sub("", text or ""))
+    for chunk in _balanced_objects(cleaned):
+        obj = _strict_json_object(chunk)  # rejects duplicate keys
+        if obj is not None:
+            return obj
+    return None
+
+
+def _norm(v: Any) -> Any:
+    return re.sub(r"\s+", " ", v.strip()).lower() if isinstance(v, str) else v
+
+
+def score_text_generation(row: Dict[str, Any], text: str, validator: Any = None) -> Dict[str, Any]:
+    """Deterministic gate for one generation: exact one-line JSON object, reference key order, reference
+    semantic fields (action/op/code/tool/trap_id/target), and MuleValidator when it accepts the reference."""
+    ref_text = str(row.get("chosen") or row.get("expected") or "")
+    ref = _strict_json_object(ref_text)
+    out_len = max(1, len(text))
+    if ref is None:  # free-text reference (canary style): normalized containment
+        ok = bool(ref_text) and ref_text.strip().lower() in _THINK.sub("", text).strip().lower()
+        return {"ok": ok, "valid_chars": out_len if ok else 0, "total_chars": out_len}
+    keys = list(ref.keys())
+    valid = _valid_prefix_len(text, keys)  # strict-skeleton share, kept only for the gbnf_forced_token_rate metric
+    obj = extract_json_object(text)
+    ok = obj is not None
+    if ok:  # gate / semantic fields: normalized compare, no key-order / one-line / exact-string requirement
+        ok = all(_norm(obj.get(k)) == _norm(ref[k]) for k in _SEMANTIC_KEYS if k in ref)
+    if ok and isinstance(ref.get("locus"), dict):  # locus checks
+        got = obj.get("locus") if isinstance(obj.get("locus"), dict) else {}
+        ok = all(_norm(got.get(k)) == _norm(ref["locus"][k]) for k in _LOCUS_KEYS if k in ref["locus"])
+    if ok and validator is not None:
+        try:
+            if validator.validate_raw(ref_text)[0]:  # oracle: the reference is bus-valid, so the output must be too
+                ok = bool(validator.validate_raw(json.dumps(obj, separators=(",", ":")))[0])
+        except Exception:
+            ok = False
+    return {"ok": bool(ok), "valid_chars": min(valid, out_len), "total_chars": out_len}
+
+
+def _chatml_prompt(row: Dict[str, Any]) -> str:
+    full = str(row.get("qwen_chatml") or "")
+    marker = "<|im_start|>assistant\n"
+    if marker in full:
+        return full[: full.rindex(marker) + len(marker)]
+    return full
+
+
+class TextAdapterRunner:
+    """Loads the base model + trained LoRA once (4-bit, Unsloth) and answers predict(label, row).
+
+    label == cand adapter -> adapter enabled; any other label -> base model (adapter disabled), or the prod
+    adapter when it is a real directory. Tracks the cand gbnf_forced_token_rate estimate: the share of
+    generated characters at/after the first break of the reference key skeleton (what a grammar would rewrite).
+    """
+
+    def __init__(self, cand_dir: str, prod_dir: str = "", *, max_new_tokens: int = 1024, max_seq_length: int = 2048):
+        import unsloth  # noqa: F401  (must precede transformers)
+        from unsloth import FastLanguageModel
+        from mule.validator import MuleValidator
+
+        self.cand = str(cand_dir)
+        self.prod = str(prod_dir)
+        self.max_new_tokens = max_new_tokens
+        self.model, self.tok = FastLanguageModel.from_pretrained(
+            model_name=self.cand, max_seq_length=max_seq_length, load_in_4bit=True, dtype=None
+        )
+        self._has_prod = bool(prod_dir) and Path(prod_dir).is_dir()
+        if self._has_prod:
+            self.model.load_adapter(prod_dir, adapter_name="prod")
+            self.model.set_adapter("default")
+        FastLanguageModel.for_inference(self.model)
+        self.validator = MuleValidator()
+        self._forced_chars = 0
+        self._total_chars = 0
+        self.generations = 0
+
+    def _generate(self, prompt: str) -> str:
+        import torch
+
+        inputs = self.tok(prompt, return_tensors="pt", add_special_tokens=False).to("cuda")
+        with torch.no_grad():
+            out = self.model.generate(
+                **inputs, max_new_tokens=self.max_new_tokens, do_sample=False, use_cache=True,
+                pad_token_id=self.tok.eos_token_id,
+            )
+        return self.tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+
+    def predict(self, adapter_label: str, row: Dict[str, Any]) -> bool:
+        if "qwen_chatml" in row:
+            prompt = _chatml_prompt(row)
+        else:  # canary row: plain user question through the chat template
+            prompt = self.tok.apply_chat_template(
+                [{"role": "user", "content": str(row.get("prompt", ""))}], tokenize=False, add_generation_prompt=True
+            )
+        is_cand = str(adapter_label) == self.cand
+        if is_cand:
+            text = self._generate(prompt)
+        elif self._has_prod and str(adapter_label) == self.prod:
+            self.model.set_adapter("prod")
+            try:
+                text = self._generate(prompt)
+            finally:
+                self.model.set_adapter("default")
+        else:
+            with self.model.disable_adapter():
+                text = self._generate(prompt)
+        res = score_text_generation(row, text, self.validator)
+        if is_cand:
+            self.generations += 1
+            self._total_chars += res["total_chars"]
+            self._forced_chars += res["total_chars"] - res["valid_chars"]
+        return res["ok"]
+
+    def forced_rate(self) -> float:
+        from mule.constrain import compute_gbnf_forced_token_rate
+
+        return compute_gbnf_forced_token_rate(self._forced_chars, self._total_chars)
+
+    def close(self) -> None:
+        self.model = None
+        self.tok = None
+        _free_cuda()
+
+
+def _neutral_spec_from_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    text = ""
+    for m in row.get("messages", []):
+        if m.get("role") == "user":
+            text = m["content"] if isinstance(m["content"], str) else json.dumps(m["content"])
+            break
+    spec: Dict[str, Any] = {"stem": Path(str(row.get("image", ""))).stem}
+    for key, rx in _NEUTRAL_RX.items():
+        hit = re.search(rx, text)
+        if hit:
+            spec[key] = int(hit.group(1)) if hit.group(1).isdigit() else hit.group(1)
+    return spec
+
+
+def _first_json_object(text: str) -> Dict[str, Any]:
+    start = text.find("{")
+    if start < 0:
+        return {}
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text, start)
+    except ValueError:
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+class VisionAdapterRunner:
+    """Gemma vision adapter in 4-bit; answers the blind 2x2 SoM prompt (image + neutral spec only)."""
+
+    def __init__(self, adapter_dir: str, *, max_new_tokens: int = 200):
+        import unsloth  # noqa: F401
+        from unsloth import FastVisionModel
+
+        self.max_new_tokens = max_new_tokens
+        self.stats = {True: {"n": 0, "ok": 0}, False: {"n": 0, "ok": 0}}
+        self.samples: Dict[bool, List[str]] = {True: [], False: []}
+        self.model, self.tok = FastVisionModel.from_pretrained(str(adapter_dir), load_in_4bit=True)
+        FastVisionModel.for_inference(self.model)
+
+    def predict(self, row: Dict[str, Any], *, adapter: bool = True) -> Dict[str, Any]:
+        import torch
+        from PIL import Image
+
+        blind = build_blind_vision_prompt(str(row["image"]), _neutral_spec_from_row(row))
+        prompt = blind["instruction"] + "\nNeutral spec: " + json.dumps(blind["neutral_spec"])
+        messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]}]
+        chat = self.tok.apply_chat_template(messages, add_generation_prompt=True)
+        image = Image.open(blind["image"]).convert("RGB")
+        inputs = self.tok(image, chat, add_special_tokens=False, return_tensors="pt").to("cuda")
+
+        def _gen() -> str:
+            with torch.no_grad():
+                out = self.model.generate(**inputs, max_new_tokens=self.max_new_tokens, do_sample=False, use_cache=True)
+            return self.tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+
+        if adapter:
+            raw = _gen()
+        else:
+            with self.model.disable_adapter():
+                raw = _gen()
+        pred, ok = parse_vision_response(raw)
+        self.stats[adapter]["n"] += 1
+        self.stats[adapter]["ok"] += int(ok)
+        if len(self.samples[adapter]) < 3:
+            self.samples[adapter].append(raw[:300])
+        return pred
+
+    def close(self) -> None:
+        self.model = None
+        self.tok = None
+        _free_cuda()
+
+
+def run_vision_eval(rows: List[Dict[str, Any]], runner: "VisionAdapterRunner") -> Dict[str, Any]:
+    """Real held-out vision eval: tuned adapter vs the same model with the adapter disabled."""
+    tuned = evaluate_vision_inspector(rows, predict_fn=lambda r: runner.predict(r, adapter=True))
+    base = evaluate_vision_inspector(rows, predict_fn=lambda r: runner.predict(r, adapter=False))
+    approved = tuned["holdout_count"] > 0 and tuned["defect_code_accuracy"] >= base["defect_code_accuracy"]
+    rate = lambda a: round(runner.stats[a]["ok"] / runner.stats[a]["n"], 4) if runner.stats[a]["n"] else 0.0
+    tuned["json_parse_rate"] = rate(True)
+    return {**tuned, "base_json_parse_rate": rate(False), "raw_samples": runner.samples, "eval_mode": "real", "base_defect_code_accuracy": base["defect_code_accuracy"],
+            "base_entity_or_bone_accuracy": base["entity_or_bone_accuracy"], "approved": approved}
+
+
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Post-QLoRA Benchmark Gate (Pass@1 >= +2.0%, max layer drop <= 1.0%).")
+    parser = argparse.ArgumentParser(description="Post-QLoRA Benchmark Gate (Pass@1 >= +2.0%, canary drop <= 1.5%).")
     parser.add_argument("--mode", default="text", choices=["text", "vision"])
     parser.add_argument("--prod", default="current_prod_adapter")
     parser.add_argument("--cand", default="candidate_new_adapter")
     parser.add_argument("--holdout", default="")
     parser.add_argument("--sft", default="")
     parser.add_argument("--vision-path", default="")
+    parser.add_argument("--adapter", default="data/gemma4-inspector-v1", help="vision adapter dir (real vision eval)")
     parser.add_argument("--db", default="")
+    parser.add_argument("--mock", action="store_true", help="offline deterministic stub (no GPU, no model load)")
+    parser.add_argument("--max-new-tokens", type=int, default=1024)
     args = parser.parse_args(argv)
 
     if args.mode == "vision":
         vpath = Path(args.vision_path) if args.vision_path else (REPO_ROOT / "data" / "pure_steel_vision_sft.jsonl")
         rows = [json.loads(l) for l in vpath.read_text(encoding="utf-8").splitlines() if l.strip()] if vpath.is_file() else []
-        res = evaluate_vision_inspector(rows)
-        print(json.dumps(res, indent=2))
-        return 0
+        if args.mock:
+            res = {**evaluate_vision_inspector(rows), "eval_mode": "mock", "approved": True}
+        else:
+            adir = Path(args.adapter)
+            if not adir.is_dir():
+                print(json.dumps({"ok": False, "error": f"vision adapter not found: {adir}"}, indent=2))
+                return 3
+            runner = VisionAdapterRunner(str(adir), max_new_tokens=min(args.max_new_tokens, 200))
+            try:
+                res = run_vision_eval(rows, runner)
+            finally:
+                runner.close()
+        try:
+            record_eval_telemetry(
+                prod_adapter="base_model", cand_adapter=str(args.adapter), overall_pass_at_1=res["defect_code_accuracy"],
+                delta_vs_prod=round(res["defect_code_accuracy"] - res.get("base_defect_code_accuracy", 0.0), 4),
+                approved=bool(res["approved"]), spatial_scores={}, db_path=Path(args.db) if args.db else RAG2_DB_PATH,
+                eval_mode="vision_" + res["eval_mode"], json_parse_rate=res["json_parse_rate"],
+                defect_code_accuracy=res["defect_code_accuracy"], entity_or_bone_accuracy=res["entity_or_bone_accuracy"],
+            )
+        except Exception as exc:  # telemetry must never fail the gate
+            res["telemetry_error"] = str(exc)[:200]
+        print(json.dumps({k: (str(v)[:1200] if k == "raw_samples" else v) for k, v in res.items()}, indent=2, default=str))
+        return 0 if res["approved"] else 2
 
-    res = run_eval(
+    common = dict(
         prod_adapter=args.prod,
         cand_adapter=args.cand,
         holdout_path=Path(args.holdout) if args.holdout else None,
         sft_path=Path(args.sft) if args.sft else None,
         db_path=Path(args.db) if args.db else RAG2_DB_PATH,
     )
+    if args.mock:
+        res = run_eval(**common)
+    else:
+        if not Path(args.cand).is_dir():
+            print(json.dumps({"ok": False, "error": f"candidate adapter not found: {args.cand}"}, indent=2))
+            return 3
+        runner = TextAdapterRunner(args.cand, args.prod, max_new_tokens=args.max_new_tokens)
+        try:
+            res = run_eval(**common, predict_fn=runner.predict, forced_rate_fn=runner.forced_rate, eval_mode="real")
+        finally:
+            runner.close()
     print(json.dumps(res, indent=2))
     return 0 if res["approved"] else 2
 

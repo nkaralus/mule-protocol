@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -21,6 +22,59 @@ from mule_protocol.apply_proposals import apply_proposals  # noqa: E402
 from mule_protocol.mutate_spatial import latest_spatial_multipliers  # noqa: E402
 
 MAX_CANARY_DRIFT = 0.015
+
+VEHICLE_RIG_BRANCH = "studio_build.refine_detail_passes"  # Q2 local_caged branch (branch_policy.py)
+VEHICLE_RIG_ERROR_CODE = "POSE_FUZZ_FAIL"
+
+
+def vehicle_rig_clamp_proposals() -> List[Dict[str, Any]]:
+    """Kinematic clamp proposals for vehicle rigs (Q2 local_caged / POSE_FUZZ_FAIL clusters).
+
+    Every proposal is a normal schema-tightening proposal, so apply_proposals replays all historical PURE_STEEL
+    assets against it (REJECTED_OVERCONSTRAINED: widen on range/enum misses, quarantine otherwise) and
+    temper_schema_and_weights runs the canary_bench drift gate (<= 1.5%) before anything is applied.
+    """
+    def prop(suffix: str, rule: str, fix: str, ranges: Dict[str, List[float]]) -> Dict[str, Any]:
+        return {
+            "tool_branch": VEHICLE_RIG_BRANCH,
+            "error_code": f"{VEHICLE_RIG_ERROR_CODE}_{suffix}",
+            "rule_text": rule,
+            "fix_formula": fix,
+            "validator_slot_rules": {},
+            "compile_clamps_default": {"ranges": ranges},
+        }
+
+    return [
+        prop(
+            "PIVOT_CLEARANCE",
+            "Pivot-to-AABB clearance must be at least 0.05 before any rotation sweep.",
+            "min_pivot_clearance >= 0.05",
+            {"min_pivot_clearance": [0.05, 1.0e6]},
+        ),
+        prop(
+            "CONTINUOUS_SPINNER",
+            "Continuous spinner / rotor / wheel rigs: primary axis within [-360, 360] degrees, off-axis drift within [-5, 5].",
+            "primary_axis_deg in [-360, 360]; off_axis_drift_deg in [-5, 5]",
+            {"primary_axis_deg": [-360.0, 360.0], "off_axis_drift_deg": [-5.0, 5.0]},
+        ),
+        prop(
+            "ARTICULATED_SURFACE",
+            "Articulated control surfaces / rudders / flaps are clamped to [-35, 35] degrees.",
+            "articulation_deg in [-35, 35]",
+            {"articulation_deg": [-35.0, 35.0]},
+        ),
+    ]
+
+
+def merge_vehicle_proposals(proposals_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Existing proposals document (default data/schema_tightening_proposals.json) plus the vehicle clamps (no dupes)."""
+    ppath = proposals_path or (REPO_ROOT / "data" / "schema_tightening_proposals.json")
+    doc: Dict[str, Any] = json.loads(ppath.read_text(encoding="utf-8")) if ppath.is_file() else {}
+    props = list(doc.get("proposals") or [])
+    have = {(p.get("tool_branch"), p.get("error_code")) for p in props}
+    props.extend(p for p in vehicle_rig_clamp_proposals() if (p["tool_branch"], p["error_code"]) not in have)
+    doc["proposals"] = props
+    return doc
 
 
 def check_canary_drift(db_path: Path = RAG2_DB_PATH, max_drift: float = MAX_CANARY_DRIFT) -> Dict[str, Any]:
@@ -43,6 +97,7 @@ def temper_schema_and_weights(
     db_path: Path = RAG2_DB_PATH,
     proposals_path: Optional[Path] = None,
     out_clamps_path: Optional[Path] = None,
+    include_vehicle_clamps: bool = True,
 ) -> Dict[str, Any]:
     multipliers = latest_spatial_multipliers(db_path)
     canary = check_canary_drift(db_path)
@@ -54,7 +109,14 @@ def temper_schema_and_weights(
             "round2_multipliers": multipliers,
             "applied": 0,
         }
-    ap_res = apply_proposals(proposals_path=proposals_path, db_path=db_path, out_clamps_path=out_clamps_path)
+    if include_vehicle_clamps:
+        merged = merge_vehicle_proposals(proposals_path)
+        with tempfile.TemporaryDirectory() as td:
+            mpath = Path(td) / "proposals_with_vehicle_clamps.json"
+            mpath.write_text(json.dumps(merged), encoding="utf-8", newline="\n")
+            ap_res = apply_proposals(proposals_path=mpath, db_path=db_path, out_clamps_path=out_clamps_path)
+    else:
+        ap_res = apply_proposals(proposals_path=proposals_path, db_path=db_path, out_clamps_path=out_clamps_path)
     return {
         "ok": True,
         "canary": canary,

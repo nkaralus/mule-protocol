@@ -100,6 +100,21 @@ $BaseModelPath = $Model
 $BaseGemmaModelPath = $GemmaModel
 function Resolve-PromotedGguf([string]$Role, [string]$BasePath) {
     if ($RollbackAdapters -or -not $UsePromotedAdapters) { return $BasePath }
+    # data\active_models.json (written by scripts\smelt.ps1) is authoritative when present: only promoted=true entries are
+    # served, so a -ForceExportGguf build that did not pass the eval gate never reaches the live workers.
+    $registry = Join-Path (Split-Path -Parent $PSScriptRoot) "data\active_models.json"
+    if (Test-Path $registry) {
+        $key = if ($Role -eq "coder") { "qwen" } elseif ($Role -eq "eyes") { "gemma_inspector" } else { $null }
+        if (-not $key) { return $BasePath }
+        try { $reg = Get-Content $registry -Raw | ConvertFrom-Json -ErrorAction Stop }
+        catch { Write-Warning "unreadable $registry ($_); using base GGUF for $Role"; return $BasePath }
+        $entry = $reg.$key
+        if ($null -eq $entry -or $entry.promoted -ne $true) { Write-Host "active_models.json: $key not promoted; using base GGUF for $Role"; return $BasePath }
+        $hit = @($entry.gguf) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+        if ($hit) { Write-Host "Promoted GGUF (active_models.json) for ${Role}: $hit"; return [string]$hit }
+        Write-Warning "active_models.json $key is promoted but its GGUF is missing; using base GGUF for $Role"
+        return $BasePath
+    }
     if (-not (Test-Path $PromotedGgufDir)) { return $BasePath }
     $pat = if ($Role -eq "coder") { "*qwen*forge*.gguf" } elseif ($Role -eq "eyes") { "*gemma*inspector*.gguf" } else { "*.gguf" }
     $hit = Get-ChildItem -Path $PromotedGgufDir -Filter $pat -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1

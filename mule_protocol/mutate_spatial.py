@@ -548,6 +548,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         projects_root=Path(args.projects_root) if args.projects_root else None,
         out_path=Path(args.out) if args.out else None,
         render_som=args.render_som,
+        crop_to_locus=args.crop_to_locus,
     )
     print(json.dumps(res, indent=2))
     return 0
