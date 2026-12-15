@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "updated_at": "2026-12-13T21:25:33.694059+00:00",
+  "updated_at": "2026-12-15T06:56:36.950611+00:00",
   "routing": {
     "env_probe": {
       "quadrant": "Q1",
@@ -36,14 +36,13 @@
       "calls": 1
     },
     "issue_hunter": {
-      "quadrant": "Q3",
-      "mode": "rung2_escalate",
-      "rung": 2,
-      "weight_multiplier": 1.25,
-      "boost_counterfactual": true,
-      "pass_at_1": 0.625,
+      "quadrant": "MID",
+      "mode": "hybrid",
+      "rung": 1,
+      "weight_multiplier": 1.0,
+      "pass_at_1": 0.8108,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 16
+      "calls": 37
     },
     "mcp_tool_contracts:forge2-op-compile_geo": {
       "quadrant": "Q3",

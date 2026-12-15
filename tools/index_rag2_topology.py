@@ -337,6 +337,25 @@ def _index_flagship_rules() -> None:
         "do_not_use": "Do not look for patches in bedrock-forge-2/data/addon_patches or bundles in bedrock-forge-2/dist/marketplace; both were removed.",
         "payload": {"status": "approved", "source": str(cfg), "flagships": summary},
     })
+    fcm_root = Path(r"C:\Users\Nkara\fluid-combat-movement")
+    if fcm_root.is_dir():
+        rag2_write({
+            "id": "repo_catalog:fluid-combat-movement",
+            "domain": "repo_catalog",
+            "title": "fluid-combat-movement (Fluid Combat & Movement v1.4.0)",
+            "when_to_use": "When working on player stances, double/triple jump, Titanfall wall-run/kick, dodge-dash, Scorpion chain pull, rolling combo meter, or Spec B player animations.",
+            "do_not_use": "Never override BP/entities/player.json (PLAYER_ENTITY_CONFLICT) or add waist/body position translations (PLAYER_RIG_TORSO_DETACH).",
+            "payload": {
+                "status": "approved",
+                "name": "fluid-combat-movement",
+                "local_path": str(fcm_root),
+                "rules_path": str(fcm_root / "FORGE_RULES.json"),
+                "dist_mcaddon": str(fcm_root / "dist" / "fluid-combat-movement.mcaddon"),
+                "capabilities": ["pbr"],
+                "min_engine_version": [1, 21, 120],
+                "script_apis": ["@minecraft/server@2.8.0", "@minecraft/server-ui@2.1.0"],
+            },
+        })
 
 
 def main() -> None:
