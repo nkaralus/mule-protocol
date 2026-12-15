@@ -172,6 +172,7 @@ try {
                 Write-Host "[GGUF] $($job.Dir) -> $($job.Out) ($($job.Quant), pre-built llama-quantize.exe, no CMake)..." -ForegroundColor Cyan
                 & $TrainPy scripts/export_gguf.py $job.Kind $job.Dir $job.Out $job.Quant
                 if ($LASTEXITCODE -ne 0) { Write-Warning "GGUF export failed for $($job.Dir) ($LASTEXITCODE); adapter is intact."; continue }
+                if ($job.Kind -eq "vision" -and -not (Get-ChildItem (Join-Path $RepoRoot $job.Out) -Filter "mmproj-*.gguf" -ErrorAction SilentlyContinue)) { Write-Warning "vision GGUF $($job.Out) has no mmproj-*.gguf projector; llama.cpp cannot take images with it."; continue }
                 Set-ActiveModel $job.Key $job.Dir $job.Out ([bool]$job.Promoted)
                 Wait-GpuIdle
             }

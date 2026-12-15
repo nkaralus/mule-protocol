@@ -32,9 +32,22 @@ def test_coplanar_fold_is_narrow():
     assert not ok(json.dumps({**REF, "target": "pack_RP/models/entity/other.geo.json"}))
     assert not ok(json.dumps({**REF, "code": "AABB_INTERSECTION"}))
     assert not ok(json.dumps({**REF, "action": "apply_guard"}))
-    # no cross-family folding: an engine bound code never equals the unified viewport code
+    # no cross-family folding: a viewport code never equals an AABB / z-fight code
     row = {**ROW, "chosen": json.dumps({"action": "patch_rig", "op": "clamp", "target": "t", "code": "SCALE_BOUND_FAIL"})}
-    assert not score_text_generation(row, json.dumps({"action": "patch_rig", "op": "clamp", "target": "t", "code": "VIEWPORT_BOUNDS_CLIP"}))["ok"]
+    assert not score_text_generation(row, json.dumps({"action": "patch_rig", "op": "clamp", "target": "t", "code": "AABB_INTERSECTION"}))["ok"]
+    assert not score_text_generation(row, json.dumps({"action": "patch_rig", "op": "clamp", "target": "t", "code": "COPLANAR_Z_FIGHT"}))["ok"]
+
+
+def test_scale_bound_fail_aliases_viewport_bounds_clip_both_ways():
+    ref = {"action": "patch_rig", "op": "clamp_uv_bounds", "target": "pack_RP/models/entity/a.geo.json",
+           "code": "VIEWPORT_BOUNDS_CLIP", "uv": [0, 0], "bounds": [64, 64]}
+    for want, got in (("VIEWPORT_BOUNDS_CLIP", "SCALE_BOUND_FAIL"), ("SCALE_BOUND_FAIL", "VIEWPORT_BOUNDS_CLIP")):
+        row = {**ROW, "error_code": "SCALE_BOUND_FAIL", "gate": "SCALE_BOUND_FAIL", "chosen": json.dumps({**ref, "code": want})}
+        assert score_text_generation(row, json.dumps({**ref, "code": got}))["ok"]
+        assert not score_text_generation(row, json.dumps({**ref, "code": got, "op": "scale"}))["ok"]
+        assert not score_text_generation(row, json.dumps({**ref, "code": got, "target": "other.geo.json"}))["ok"]
+    g = C.compile_session_gbnf({"fault": {"code": "SCALE_BOUND_FAIL"}, "locus": {"entity_or_bone": "head"}})
+    assert '"\\"SCALE_BOUND_FAIL\\""' in g and '"\\"VIEWPORT_BOUNDS_CLIP\\""' in g
 
 
 def test_full_geometry_answer_still_fails():

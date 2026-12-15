@@ -2,6 +2,8 @@
 
 Never invokes CMake / llama.cpp source builds. Usage:
   python scripts/export_gguf.py <text|vision> <adapter_dir> <out_dir> <QUANT> [--hf-dir DIR]
+`vision` also writes the multimodal projector next to the model as mmproj-<name>-f16.gguf (convert_hf_to_gguf.py --mmproj),
+which llama.cpp needs to take images; the export fails if it cannot be produced.
 --hf-dir reuses an already-merged HF checkpoint (skips model load + merge); --delete-hf removes it afterwards.
 The f16 intermediate and merged HF dir are deleted in a finally block, even on error.
 """
@@ -52,6 +54,7 @@ def main() -> int:
     hf = Path(a.hf_dir) if a.hf_dir else out / "_hf"
     f16 = out / f"{name}-f16.gguf"
     final = out / f"{name}-{a.quant}.gguf"
+    mmproj = out / f"mmproj-{name}-f16.gguf"
     ok = False
     try:
         if merged_here:
@@ -70,6 +73,10 @@ def main() -> int:
         subprocess.run([quantize, str(f16), str(final), a.quant], check=True)
         if not final.is_file() or final.stat().st_size < 1_000_000:
             raise SystemExit(f"quantized output missing/empty: {final}")
+        if a.kind == "vision":  # vision projector from the same merged HF checkpoint, before it is deleted
+            subprocess.run([sys.executable, convert, str(hf), "--mmproj", "--outtype", "f16", "--outfile", str(mmproj)], check=True)
+            if not mmproj.is_file() or mmproj.stat().st_size < 1_000_000:
+                raise SystemExit(f"mmproj output missing/empty: {mmproj}")
         ok = True
     finally:
         # Disk guard: the f16 intermediate and merged 16-bit HF dir are removed immediately, success or not.
@@ -78,7 +85,10 @@ def main() -> int:
             shutil.rmtree(hf, ignore_errors=True)
         if not ok:
             final.unlink(missing_ok=True)
+            mmproj.unlink(missing_ok=True)
     print("GGUF_EXPORTED", final, f"{final.stat().st_size/2**30:.2f} GiB")
+    if a.kind == "vision":
+        print("MMPROJ_EXPORTED", mmproj, f"{mmproj.stat().st_size/2**30:.2f} GiB")
     return 0
 
 

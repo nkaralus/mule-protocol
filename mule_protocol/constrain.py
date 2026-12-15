@@ -36,7 +36,7 @@ OPEN_UPPER = 64.0            # stand-in upper bound for lower-bound-only clamps 
 MAX_FILE_ENUM = 400
 MAX_BONE_ENUM = 400
 DEFAULT_STEP = {"min_pivot_clearance": ZFIGHT_STEP}
-CODE_ALIASES = {"COPLANAR_Z_FIGHT": ("Z_FIGHTING",)}
+CODE_ALIASES = {"COPLANAR_Z_FIGHT": ("Z_FIGHTING",), "VIEWPORT_BOUNDS_CLIP": ("SCALE_BOUND_FAIL",)}
 
 
 def _code_family(code: str) -> List[str]:

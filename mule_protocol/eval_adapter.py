@@ -610,13 +610,18 @@ def _is_coplanar_code(v: Any) -> bool:
     return isinstance(v, str) and map_spatial_fault_code(v.strip()) == "COPLANAR_Z_FIGHT"
 
 
+def _is_viewport_code(v: Any) -> bool:
+    return isinstance(v, str) and map_spatial_fault_code(v.strip()) == "VIEWPORT_BOUNDS_CLIP"
+
+
 def _semantic_equal(key: str, got: Any, want: Any, obj: Dict[str, Any], ref: Dict[str, Any]) -> bool:
     """Normalized field compare. Z-fight family only: the engine code (Z_FIGHTING, the ticket's own fault.code) folds onto
-    the unified COPLANAR_Z_FIGHT, and `translate` / `offset_coplanar_face` (the computed patch) are the same separating move."""
+    the unified COPLANAR_Z_FIGHT, SCALE_BOUND_FAIL (the engine bound code) folds onto VIEWPORT_BOUNDS_CLIP, and `translate` / `offset_coplanar_face` (the computed patch) are the same separating move."""
     if _norm(got) == _norm(want):
         return True
     if key == "code":
-        return _is_coplanar_code(got) and _is_coplanar_code(want)
+        return ((_is_coplanar_code(got) and _is_coplanar_code(want))
+                or (_is_viewport_code(got) and _is_viewport_code(want)))
     if key == "op":
         return (_norm(got) in COPLANAR_PATCH_OPS and _norm(want) in COPLANAR_PATCH_OPS
                 and _is_coplanar_code(obj.get("code")) and _is_coplanar_code(ref.get("code")))
