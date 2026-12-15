@@ -1120,6 +1120,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--db", default="")
     parser.add_argument("--mock", action="store_true", help="offline deterministic stub (no GPU, no model load)")
     parser.add_argument("--max-new-tokens", type=int, default=1024)
+    parser.add_argument("--verify-gguf", default="", metavar="FILE.gguf",
+                        help="GGUF vs HF-adapter parity on the holdout (--mode text|vision; --adapter / --cand = the HF adapter dir); logs adapter_eval_telemetry.")
+    parser.add_argument("--mmproj", default="", help="vision projector GGUF for --verify-gguf --mode vision")
     parser.add_argument("--refresh-holdout", action="store_true",
                         help="Rebuild data/eval_holdout.jsonl from the current PURE_STEEL SFT trajectories (shop_ticket/v1 prompts) and exit.")
     args = parser.parse_args(argv)
@@ -1135,6 +1138,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                           "viewport_bounds_clip": sum(1 for r in rows if _holdout_spatial_code(r) == "VIEWPORT_BOUNDS_CLIP"),
                           "round1_clean": sum(1 for r in rows if r["round1_clean"])}, indent=2))
         return 0
+
+    if args.verify_gguf:
+        from mule_protocol import verify_gguf as VG
+
+        db = Path(args.db) if args.db else None
+        if args.mode == "vision":
+            res = VG.verify_vision(args.verify_gguf, args.mmproj, args.adapter, db=db)
+        else:
+            res = VG.verify_text(args.verify_gguf, args.cand, db=db, max_new_tokens=args.max_new_tokens)
+        print(json.dumps(res, indent=2, default=str))
+        return 0 if res["parity"] else 2
 
     if args.mode == "vision":
         vpath = Path(args.vision_path) if args.vision_path else (REPO_ROOT / "data" / "pure_steel_vision_sft.jsonl")

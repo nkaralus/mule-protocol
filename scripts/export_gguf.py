@@ -41,8 +41,12 @@ def main() -> int:
     ap.add_argument("out")
     ap.add_argument("quant")
     ap.add_argument("--hf-dir", default="")
+    ap.add_argument("--mmproj-only", action="store_true",
+                    help="vision only: write just the mmproj projector (merge + convert --mmproj); leave an existing quantized GGUF untouched")
     ap.add_argument("--delete-hf", action="store_true", help="also delete the --hf-dir checkpoint afterwards")
     a = ap.parse_args()
+    if a.mmproj_only and a.kind != "vision":
+        raise SystemExit("--mmproj-only needs the vision kind")
 
     quantize = _find("LLAMA_QUANTIZE_EXE", QUANT_CANDIDATES, "llama-quantize.exe", "llama-quantize.exe")
     convert = _find("LLAMA_CONVERT_HF", CONVERT_CANDIDATES, "convert_hf_to_gguf.py")
@@ -69,10 +73,11 @@ def main() -> int:
             del model, tok
             import gc, torch
             gc.collect(); torch.cuda.empty_cache()
-        subprocess.run([sys.executable, convert, str(hf), "--outtype", "f16", "--outfile", str(f16)], check=True)
-        subprocess.run([quantize, str(f16), str(final), a.quant], check=True)
-        if not final.is_file() or final.stat().st_size < 1_000_000:
-            raise SystemExit(f"quantized output missing/empty: {final}")
+        if not a.mmproj_only:
+            subprocess.run([sys.executable, convert, str(hf), "--outtype", "f16", "--outfile", str(f16)], check=True)
+            subprocess.run([quantize, str(f16), str(final), a.quant], check=True)
+            if not final.is_file() or final.stat().st_size < 1_000_000:
+                raise SystemExit(f"quantized output missing/empty: {final}")
         if a.kind == "vision":  # vision projector from the same merged HF checkpoint, before it is deleted
             subprocess.run([sys.executable, convert, str(hf), "--mmproj", "--outtype", "f16", "--outfile", str(mmproj)], check=True)
             if not mmproj.is_file() or mmproj.stat().st_size < 1_000_000:
@@ -84,9 +89,11 @@ def main() -> int:
         if merged_here or a.delete_hf:
             shutil.rmtree(hf, ignore_errors=True)
         if not ok:
-            final.unlink(missing_ok=True)
+            if not a.mmproj_only:
+                final.unlink(missing_ok=True)
             mmproj.unlink(missing_ok=True)
-    print("GGUF_EXPORTED", final, f"{final.stat().st_size/2**30:.2f} GiB")
+    if not a.mmproj_only:
+        print("GGUF_EXPORTED", final, f"{final.stat().st_size/2**30:.2f} GiB")
     if a.kind == "vision":
         print("MMPROJ_EXPORTED", mmproj, f"{mmproj.stat().st_size/2**30:.2f} GiB")
     return 0
