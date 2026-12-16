@@ -1,0 +1,149 @@
+{
+  "ok": true,
+  "session": "gauntlet-20261216T224200",
+  "backend": "llama.cpp",
+  "stage": "2A",
+  "text_model": "qwen-forge-v1-prev-Q4_K_M.gguf",
+  "vision_model": "gemma4-inspector-v1-Q8_0.gguf",
+  "tasks": 48,
+  "per_branch": {
+    "compile_geo_archetype": {
+      "samples": 12,
+      "pass_at_1": 0.0,
+      "pass_after_retry": 0.4167,
+      "gbnf_forced_token_rate": 0.0403,
+      "forced_rate_source": "llama_cpp_gbnf",
+      "avg_latency_ms": 4216.2,
+      "retry_count": 23,
+      "top_faults": {
+        "CONTRACT": 12
+      },
+      "vram_delta_mb": 9504
+    },
+    "compile_geo_part": {
+      "samples": 12,
+      "pass_at_1": 1.0,
+      "pass_after_retry": 1.0,
+      "gbnf_forced_token_rate": 0.0,
+      "forced_rate_source": "llama_cpp_gbnf",
+      "avg_latency_ms": 1163.4,
+      "retry_count": 0,
+      "top_faults": {},
+      "vram_delta_mb": 9472
+    },
+    "mesh_mirror": {
+      "samples": 12,
+      "pass_at_1": 0.0,
+      "pass_after_retry": 0.0,
+      "gbnf_forced_token_rate": 0.0,
+      "forced_rate_source": "llama_cpp_gbnf",
+      "avg_latency_ms": 2522.2,
+      "retry_count": 24,
+      "top_faults": {
+        "WRONG_VALUE": 12
+      },
+      "vram_delta_mb": 9479
+    },
+    "render_rig_views": {
+      "samples": 12,
+      "pass_at_1": 0.25,
+      "pass_after_retry": 0.25,
+      "json_parse_rate": 1.0,
+      "entity_or_bone_accuracy": 0.4167,
+      "gbnf_forced_token_rate": 0.0,
+      "forced_rate_source": "not_applicable",
+      "avg_latency_ms": 352.3,
+      "retry_count": 0,
+      "top_faults": {
+        "WRONG_CODE": 9
+      },
+      "vram_delta_mb": 4745
+    }
+  },
+  "legs": [
+    {
+      "leg": "text:8080",
+      "port": 8080,
+      "gguf": "models/gguf/qwen-forge-v1-prev/qwen-forge-v1-prev-Q4_K_M.gguf",
+      "mmproj": null,
+      "vram_baseline_mb": 1446,
+      "pid": 2368,
+      "vram_loaded_mb": 10505,
+      "branches": [
+        "compile_geo_archetype",
+        "compile_geo_part",
+        "mesh_mirror"
+      ],
+      "pid_exited": true,
+      "vram_after_teardown_mb": 1430,
+      "vram_delta_after_teardown_mb": -16,
+      "ok": true
+    },
+    {
+      "leg": "vision:8081",
+      "port": 8081,
+      "gguf": "models/gguf/gemma4-inspector-v1/gemma4-inspector-v1-Q8_0.gguf",
+      "mmproj": "models/gguf/gemma4-inspector-v1/mmproj-gemma4-inspector-v1-f16.gguf",
+      "vram_baseline_mb": 1430,
+      "pid": 20600,
+      "vram_loaded_mb": 5042,
+      "branches": [
+        "render_rig_views"
+      ],
+      "pid_exited": true,
+      "vram_after_teardown_mb": 1466,
+      "vram_delta_after_teardown_mb": 36,
+      "ok": true
+    }
+  ],
+  "frontier_reference": {
+    "antigravity": {
+      "mesh_bevel_chamfer": {
+        "samples": 4,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 23.5
+      },
+      "mesh_extrude_taper": {
+        "samples": 5,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 31.2
+      },
+      "mesh_mirror": {
+        "samples": 2,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 31.5
+      },
+      "mesh_auto_uv": {
+        "samples": 2,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 31.0
+      },
+      "anim_procedural_cycle": {
+        "samples": 6,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 31.2
+      },
+      "anim_controller_graph": {
+        "samples": 2,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 31.0
+      },
+      "paint_pbr": {
+        "samples": 2,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 242.5
+      },
+      "compile_geo_archetype": {
+        "samples": 1,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 47.0
+      },
+      "compile_geo_part": {
+        "samples": 3,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 26.0
+      }
+    }
+  },
+  "decoding": "greedy; Pass@1 on the unconstrained completion; forced-token rate = grammar interventions of a real llama.cpp GBNF run (text branches); render_rig_views has no grammar (not_applicable)"
+}

@@ -94,16 +94,19 @@ def compile_branch_policy(
     try:
         # The forced-token gate only counts rates measured under a real grammar sampler (llama.cpp GBNF). Rows tagged
         # forced_rate_source='hf_estimate' (HF/Unsloth conformance heuristic) are reported but never cage a branch.
-        for branch, avg_p1, avg_rate, est_rate, n_real, cnt in conn.execute(
+        # Rows tagged 'not_applicable' (a branch with no grammar, e.g. the vision inspector) are excluded the same way.
+        for branch, avg_p1, avg_rate, est_rate, n_real, n_na, cnt in conn.execute(
             """SELECT tool_branch, AVG(pass_at_1),
-                      AVG(CASE WHEN COALESCE(forced_rate_source,'') != 'hf_estimate' THEN gbnf_forced_token_rate END),
+                      AVG(CASE WHEN COALESCE(forced_rate_source,'') NOT IN ('hf_estimate','not_applicable') THEN gbnf_forced_token_rate END),
                       AVG(CASE WHEN COALESCE(forced_rate_source,'') = 'hf_estimate' THEN gbnf_forced_token_rate END),
-                      SUM(CASE WHEN COALESCE(forced_rate_source,'') != 'hf_estimate' THEN 1 ELSE 0 END), COUNT(*)
+                      SUM(CASE WHEN COALESCE(forced_rate_source,'') NOT IN ('hf_estimate','not_applicable') THEN 1 ELSE 0 END),
+                      SUM(CASE WHEN COALESCE(forced_rate_source,'') = 'not_applicable' THEN 1 ELSE 0 END), COUNT(*)
                FROM branch_telemetry WHERE COALESCE(model_tier, '') != 'frontier_reference' GROUP BY tool_branch"""
         ).fetchall():
+            basis = ("llama_cpp_gbnf" if int(n_real or 0) else
+                     "not_applicable" if int(n_na or 0) == int(cnt) else "hf_estimate_ignored")
             agg[branch] = {"p1": float(avg_p1 or 0.0), "rate": float(avg_rate or 0.0), "n": int(cnt),
-                           "est": None if est_rate is None else float(est_rate),
-                           "basis": "llama_cpp_gbnf" if int(n_real or 0) else "hf_estimate_ignored"}
+                           "est": None if est_rate is None else float(est_rate), "basis": basis}
 
         for stage, avg_p1, avg_rate, cnt in conn.execute(
             """SELECT stage, AVG(pass_at_1), AVG(gbnf_forced_token_rate), COUNT(*)

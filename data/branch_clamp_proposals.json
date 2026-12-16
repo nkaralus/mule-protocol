@@ -1,6 +1,26 @@
 {
   "proposals": [
     {
+      "tool_branch": "render_rig_views",
+      "error_code": "FRONTIER_ESCALATE_GENERIC_CLEARANCE",
+      "rule_text": "Pivot-to-AABB clearance must be at least 0.05.",
+      "fix_formula": "min_pivot_clearance >= 0.05",
+      "validator_slot_rules": {},
+      "compile_clamps_default": {
+        "ranges": {
+          "min_pivot_clearance": [
+            0.05,
+            1000000.0
+          ]
+        }
+      },
+      "evidence": {
+        "pass_at_1": 0.4375,
+        "gbnf_forced_token_rate": 0.0,
+        "sample_count": 16
+      }
+    },
+    {
       "tool_branch": "studio_build.compile_geo",
       "error_code": "FRONTIER_ESCALATE_GEO_BOUNDS",
       "rule_text": "Compiled geometry stays within the 30 px single-block bounds.",
@@ -18,6 +38,50 @@
         "pass_at_1": 0.2069,
         "gbnf_forced_token_rate": 0.0,
         "sample_count": 29
+      }
+    },
+    {
+      "tool_branch": "studio_build.compile_geo_archetype",
+      "error_code": "FRONTIER_ESCALATE_GEO_BOUNDS",
+      "rule_text": "Compiled geometry stays within the 30 px single-block bounds.",
+      "fix_formula": "bounds_px in [1, 30]",
+      "validator_slot_rules": {},
+      "compile_clamps_default": {
+        "ranges": {
+          "bounds_px": [
+            1.0,
+            30.0
+          ]
+        }
+      },
+      "evidence": {
+        "pass_at_1": 0.0,
+        "gbnf_forced_token_rate": 0.0404,
+        "sample_count": 12
+      }
+    },
+    {
+      "tool_branch": "studio_build.mesh_mirror",
+      "error_code": "FRONTIER_ESCALATE_MESH_PLANE_SEPARATION",
+      "rule_text": "Mesh ops keep coplanar plane separation >= 0.002 px and every box inside the UV canvas.",
+      "fix_formula": "min_plane_separation_px >= 0.002; uv_overflow_px == 0",
+      "validator_slot_rules": {},
+      "compile_clamps_default": {
+        "ranges": {
+          "min_plane_separation_px": [
+            0.002,
+            64.0
+          ],
+          "uv_overflow_px": [
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "evidence": {
+        "pass_at_1": 0.6111,
+        "gbnf_forced_token_rate": 0.0,
+        "sample_count": 36
       }
     }
   ]

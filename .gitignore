@@ -10,3 +10,14 @@ bridge/logs/
 bridge/dlq.jsonl
 data/mule_activity.jsonl
 .venv-train/
+
+# Stage 2A: checkpoints, renders, run logs, scratch caches (large / regenerable)
+data/gemma4-inspector-v1*/
+data/qwen-forge-v1*/
+data/som/*_zoom.png
+data/*.log
+data/active_models.json
+data/gauntlet_stage2a_report_run1_whitespace_bug.json
+data/pure_steel_round2_mix.jsonl
+unsloth_compiled_cache/
+.forge_bus.sqlite

@@ -31,12 +31,15 @@ def _server_exe() -> str:
 
 
 @contextmanager
-def llama_server(gguf: str, *, mmproj: str = "", port: int = 8090, ctx: int = 4096):
-    """Start llama-server on a private port and always terminate the process this function started."""
+def llama_server(gguf: str, *, mmproj: str = "", port: int = 8090, ctx: int = 4096, on_proc: Optional[Callable[[Any], None]] = None):
+    """Start llama-server on a private port and always terminate the process this function started.
+    `on_proc` receives the Popen handle right after launch (callers that assert teardown need its pid)."""
     cmd = [_server_exe(), "-m", str(gguf), "-ngl", "99", "-c", str(ctx), "--port", str(port), "--host", "127.0.0.1"]
     if mmproj:
         cmd += ["--mmproj", str(mmproj)]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if on_proc is not None:
+        on_proc(proc)
     try:
         base = f"http://127.0.0.1:{port}"
         for _ in range(240):

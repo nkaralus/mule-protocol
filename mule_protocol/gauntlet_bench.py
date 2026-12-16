@@ -44,6 +44,10 @@ BF2_ROOT = REPO_ROOT.parent / "bedrock-forge-2"
 SCHEMA_DIR = BF2_ROOT / "schemas" / "studio_ops"
 BRANCHES = ("compile_geo", "mesh_mirror", "mesh_extrude_taper", "mesh_bevel_chamfer", "mesh_auto_uv",
             "anim_keyframe_track", "anim_procedural_cycle", "anim_controller_graph", "paint_pbr")
+EXTRA_BRANCHES = ("compile_geo_archetype", "compile_geo_part")  # Stage 2A text ops, not part of the default 9-branch run
+TEXT_OPS = BRANCHES + EXTRA_BRANCHES
+VISION_BRANCH = "render_rig_views"  # scored on the Gemma inspector (+ mmproj), not a studio_build op
+STAGE_2A_BRANCHES = ("compile_geo_archetype", "compile_geo_part", "mesh_mirror", VISION_BRANCH)
 TASKS_PER_BRANCH = 12
 MAX_RETRIES = 2
 LOCAL_TIER = "q1_adapter"
@@ -72,6 +76,18 @@ def _task(op: str, i: int) -> Tuple[str, Dict[str, Any]]:
         mc = n(50, 900)
         return (f"Compile the rig '{name}' into a .geo.json named '{name}_geo' for an entity, with at most {mc} cubes.",
                 {"rig": name, "out": f"{name}_geo", "kind": "entity", "max_cubes": mc})
+    if op == "compile_geo_archetype":
+        arch = ("biped", "quadruped", "hull")[i % 3]  # every archetype is covered, scale and kind are seeded
+        scale = r.choice([0.5, 0.75, 1.0, 1.5, 2.0, 3.0])
+        kind = r.choice(["entity", "block"])
+        return (f"Assemble a {arch} rig named '{name}' at scale {scale} as a {kind} model.",
+                {"name": name, "archetype": arch, "scale": scale, "kind": kind})
+    if op == "compile_geo_part":
+        parent = _BONES[(i * 5 + 7) % len(_BONES)]  # always a different bone than `bone` (offset 4 of 12)
+        origin = [f(-8, 8), f(0, 24), f(-8, 8)]
+        size = [n(1, 8), n(1, 8), n(1, 8)]
+        return (f"In model '{name}', add bone '{bone}' under parent '{parent}' with origin {origin} and size {size}.",
+                {"bone": bone, "model": name, "parent": parent, "origin": origin, "size": size})
     if op == "mesh_mirror":
         bones = [f"{_BONES[(i + k) % len(_BONES)]}_left" for k in range(n(1, 3))]
         about = f(-4, 4)
@@ -248,7 +264,7 @@ def frontier_baselines(search_roots: Optional[List[Path]] = None) -> Dict[str, D
             for fam, op, outcome, lat in rows:
                 if fam not in ("claude_code", "antigravity") or not op:
                     continue
-                for b in BRANCHES:
+                for b in TEXT_OPS:
                     if str(op).endswith(b):
                         acc.setdefault((str(fam), b), []).append((1 if outcome == "PASS" else 0, float(lat or 0.0)))
     out: Dict[str, Dict[str, Dict[str, Any]]] = {}
@@ -280,9 +296,16 @@ def run_gauntlet(
         user = f"{contract_prompt(t['op'])}\n\nRequest: {t['request']}\nAnswer with the one-line JSON step only."
         text, pieces, lat = generate(SYSTEM, user)
         ok, fault = score_task(t, text)
-        forced, total = grammar_forced_tokens(pieces, gram["keys"]) if pieces else (0, 0)
+        probe = getattr(generate, "measure_forced", None)  # real grammar sampler (llama.cpp) when the backend has one
+        if probe is not None:
+            forced, total, src = probe(SYSTEM, user, gram, text, pieces)
+        else:
+            forced, total = grammar_forced_tokens(pieces, gram["keys"]) if pieces else (0, 0)
+            src = "hf_estimate"
+        sampler = getattr(generate, "sample_vram", None)
+        used_mb = sampler() if sampler is not None else None
         retries, total_lat = 0, lat
-        first_ok = ok
+        first_ok, first_fault = ok, fault  # the first attempt's fault: a retry that passes must not blank it
         while not ok and retries < MAX_RETRIES:  # NAK retry with the validator message
             retries += 1
             text, pieces2, lat2 = generate(SYSTEM, user + f"\n\nYour previous answer was rejected ({fault}). Fix it and answer again.")
@@ -290,7 +313,10 @@ def run_gauntlet(
             ok, fault = score_task(t, text)
         rate = round(forced / total, 4) if total else 0.0
         b = per.setdefault(t["op"], {"tasks": 0, "pass_first": 0, "pass_after_retry": 0, "retries": 0, "forced": 0, "tokens": 0,
-                                     "latency_ms": 0.0, "faults": {}})
+                                     "latency_ms": 0.0, "faults": {}, "vram_used_max": None, "forced_src": set()})
+        b["forced_src"].add(src)
+        if used_mb is not None:
+            b["vram_used_max"] = used_mb if b["vram_used_max"] is None else max(b["vram_used_max"], used_mb)
         b["tasks"] += 1
         b["pass_first"] += int(first_ok)
         b["pass_after_retry"] += int(ok)
@@ -299,19 +325,22 @@ def run_gauntlet(
         b["tokens"] += total
         b["latency_ms"] += total_lat
         if not first_ok:
-            code = fault.split(":")[0]
+            code = first_fault.split(":")[0]
             b["faults"][code] = b["faults"].get(code, 0) + 1
         if log:
             record_branch_event(tool_branch=f"studio_build.{t['op']}", ai_family="local_qwen", model_tier=LOCAL_TIER, rung=1,
                                 pass_at_1=1.0 if first_ok else 0.0, retry_count=retries, latency_ms=total_lat,
-                                error_code="" if first_ok else fault.split(":")[0], gbnf_forced_token_rate=rate,
-                                session_id=session, db_path=db_path, forced_rate_source="hf_estimate")
+                                error_code="" if first_ok else first_fault.split(":")[0], gbnf_forced_token_rate=rate,
+                                session_id=session, db_path=db_path, forced_rate_source=src)
     card: Dict[str, Any] = {}
+    baseline = getattr(generate, "vram_baseline_mb", None)
     for op, b in per.items():
         n = b["tasks"]
         card[op] = {"samples": n, "pass_at_1": round(b["pass_first"] / n, 4), "pass_after_retry": round(b["pass_after_retry"] / n, 4),
                     "gbnf_forced_token_rate": round(b["forced"] / b["tokens"], 4) if b["tokens"] else 0.0,
-                    "avg_latency_ms": round(b["latency_ms"] / n, 1), "retry_count": b["retries"], "top_faults": b["faults"]}
+                    "forced_rate_source": "+".join(sorted(b["forced_src"])),
+                    "avg_latency_ms": round(b["latency_ms"] / n, 1), "retry_count": b["retries"], "top_faults": b["faults"],
+                    "vram_delta_mb": (b["vram_used_max"] - baseline) if (b["vram_used_max"] is not None and baseline is not None) else None}
     refs = frontier_baselines(frontier_roots)
     if log:
         for fam, per_b in refs.items():
@@ -341,12 +370,305 @@ class _HFGenerator:
         self.r.close()
 
 
+# ---------------------------------------------------------------- llama.cpp backend (Stage 2A)
+DEFAULT_TEXT_GGUF = "models/gguf/qwen-forge-v1-prev/qwen-forge-v1-prev-Q4_K_M.gguf"
+DEFAULT_VISION_GGUF = "models/gguf/gemma4-inspector-v1/gemma4-inspector-v1-Q8_0.gguf"
+DEFAULT_MMPROJ = "models/gguf/gemma4-inspector-v1/mmproj-gemma4-inspector-v1-f16.gguf"
+DEFAULT_VRAM_TOLERANCE_MB = 64  # desktop apps move the used-VRAM figure by a few MB; a loaded model is GBs
+
+
+def gpu_used_mb() -> Optional[int]:
+    """Total used VRAM from nvidia-smi (per-process figures are N/A under WDDM). None when it cannot be read."""
+    import subprocess
+
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=15).stdout.split()
+        return int(out[0])
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def _llama_server_pids() -> List[int]:
+    import subprocess
+
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq llama-server.exe", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [int(p[1]) for p in (ln.replace('"', "").split(",") for ln in out.splitlines()) if len(p) > 1 and p[1].isdigit()]
+
+
+def _port_busy(port: int) -> bool:
+    import socket
+
+    with socket.socket() as s:
+        s.settimeout(1.0)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _verify_teardown(proc: Any, baseline: Optional[int], tol_mb: int, wait_s: float = 60.0) -> Dict[str, Any]:
+    """The server this run started must be gone and the GPU back to its pre-start level (within tol_mb)."""
+    deadline = time.time() + wait_s
+    used: Optional[int] = None
+    while True:
+        exited = proc is None or proc.poll() is not None
+        used = gpu_used_mb()
+        if exited and used is not None and baseline is not None and used <= baseline + tol_mb:
+            break
+        if time.time() > deadline:
+            break
+        time.sleep(1.0)
+    delta = (used - baseline) if (used is not None and baseline is not None) else None
+    return {"pid_exited": bool(exited), "vram_after_teardown_mb": used, "vram_delta_after_teardown_mb": delta,
+            "ok": bool(exited and delta is not None and delta <= tol_mb)}
+
+
+def heavy_leg(name: str, gguf: str, port: int, *, mmproj: str = "", ctx: int = 4096, tol_mb: int = DEFAULT_VRAM_TOLERANCE_MB,
+              baseline_wait_s: float = 5.0):
+    """One heavy llama-server at a time: refuses to start next to another llama-server or on a busy port, records the
+    pre-start VRAM, and after the server is terminated asserts the process exited and VRAM is back within tol_mb of the
+    pre-start figure (RuntimeError otherwise, so the next leg never starts on a leaked model). Yields (base_url, leg)."""
+    from contextlib import contextmanager
+    from mule_protocol.verify_gguf import llama_server
+
+    @contextmanager
+    def _cm():
+        others = _llama_server_pids()
+        if others:
+            raise RuntimeError(f"[{name}] another llama-server is running (PID {others}); one heavy model at a time. "
+                               "This run only terminates servers it started: stop that one first.")
+        if _port_busy(port):
+            raise RuntimeError(f"[{name}] port {port} is already in use")
+        for p in (gguf, mmproj):
+            if p and not Path(p).is_file():
+                raise FileNotFoundError(f"[{name}] missing model file: {p}")
+        time.sleep(baseline_wait_s)  # let a just-terminated previous leg settle before sampling the baseline
+        baseline = gpu_used_mb()
+        if baseline is None:
+            raise RuntimeError(f"[{name}] nvidia-smi unavailable: cannot assert the VRAM delta")
+        holder: Dict[str, Any] = {}
+        leg: Dict[str, Any] = {"leg": name, "port": port, "gguf": str(gguf), "mmproj": str(mmproj) or None, "vram_baseline_mb": baseline}
+        try:
+            with llama_server(str(gguf), mmproj=str(mmproj), port=port, ctx=ctx, on_proc=lambda p: holder.setdefault("proc", p)) as base:
+                leg["pid"] = holder["proc"].pid
+                time.sleep(2.0)
+                leg["vram_loaded_mb"] = gpu_used_mb()
+                yield base, leg
+        finally:
+            leg.update(_verify_teardown(holder.get("proc"), baseline, tol_mb))
+            if not leg["ok"] and sys.exc_info()[0] is None:
+                raise RuntimeError(f"[{name}] teardown failed: {json.dumps(leg)}")
+    return _cm()
+
+
+def _pieces_from(resp: Dict[str, Any]) -> List[str]:
+    """Token strings of a llama.cpp /completion answer (field name differs across builds); [] when absent."""
+    probs = resp.get("completion_probabilities") or resp.get("probs") or []
+    out = []
+    for p in probs:
+        piece = p.get("content") if isinstance(p, dict) else None
+        if piece is None and isinstance(p, dict):
+            piece = p.get("token")
+        if piece is not None:
+            out.append(str(piece))
+    return out
+
+
+def _diff_runs(a: List[str], b: List[str]) -> int:
+    """Interventions between an unconstrained and a grammar-constrained completion: maximal runs of differing tokens."""
+    import difflib
+
+    return sum(1 for tag, *_ in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if tag != "equal")
+
+
+def _compact(text: str) -> List[str]:
+    """Characters of `text` with every whitespace outside a JSON string removed. The task grammars emit compact JSON
+    (`{"a":1,"b":[2]}`), so spacing alone is never a sampler decision and must not count as an intervention."""
+    out: List[str] = []
+    in_str = esc = False
+    for ch in text.strip():
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+            out.append(ch)
+        elif not ch.isspace():
+            out.append(ch)
+    return out
+
+
+class _LlamaGenerator:
+    """Qwen GGUF on llama-server (greedy). Pass@1 is scored on the UNCONSTRAINED completion (same semantics as the HF run);
+    the forced-token rate comes from a second completion under the task's real GBNF grammar: each maximal run of
+    characters where the constrained output differs from the unconstrained one (whitespace outside strings ignored) is
+    one sampler intervention, over the unconstrained token count. Tasks whose grammar cannot be compiled, or that have
+    free object slots, fall back to the HF estimator and are labelled hf_estimate so branch_policy never cages on them."""
+
+    def __init__(self, base: str, *, max_new_tokens: int = 320, vram_baseline_mb: Optional[int] = None):
+        self.base = base
+        self.max_new_tokens = max_new_tokens
+        self.vram_baseline_mb = vram_baseline_mb
+        self._last_prompt = ""
+
+    @staticmethod
+    def _prompt(system: str, user: str) -> str:
+        return f"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"
+
+    def _complete(self, prompt: str, grammar: str = "") -> Tuple[str, List[str], float]:
+        from mule_protocol.eval_adapter import pseudo_tokens
+        from mule_protocol.verify_gguf import _post
+
+        body: Dict[str, Any] = {"prompt": prompt, "n_predict": self.max_new_tokens, "temperature": 0, "top_k": 1,
+                                "n_probs": 1, "cache_prompt": False}
+        if grammar:
+            body["grammar"] = grammar
+        t0 = time.perf_counter()
+        resp = _post(self.base + "/completion", body)
+        lat = (time.perf_counter() - t0) * 1000.0
+        text = str(resp.get("content") or "")
+        return text, (_pieces_from(resp) or pseudo_tokens(text)), lat
+
+    def __call__(self, system: str, user: str) -> Tuple[str, List[str], float]:
+        self._last_prompt = self._prompt(system, user)
+        return self._complete(self._last_prompt)
+
+    def measure_forced(self, system: str, user: str, gram: Dict[str, Any], text: str, pieces: List[str]) -> Tuple[int, int, str]:
+        from mule_protocol.eval_adapter import grammar_forced_tokens
+
+        if not gram.get("gbnf") or gram.get("free_slots") or not pieces:
+            forced, total = grammar_forced_tokens(pieces, gram["keys"]) if pieces else (0, 0)
+            return forced, total, "hf_estimate"
+        ctext, _cpieces, _lat = self._complete(self._prompt(system, user), gram["gbnf"])
+        return min(_diff_runs(_compact(text), _compact(ctext)), len(pieces)), len(pieces), "llama_cpp_gbnf"
+
+    def sample_vram(self) -> Optional[int]:
+        return gpu_used_mb()
+
+
+def select_vision_rows(n: int, path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """n rows spread evenly over the held-out tail 15% of the vision set (the split eval_adapter / verify_gguf use) whose
+    SoM image exists on disk. Deterministic. NOTE: the tail is a positional split, not a model-held-out one."""
+    p = path or (REPO_ROOT / "data" / "pure_steel_vision_sft.jsonl")
+    rows = [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+    hold = rows[-max(1, int(round(len(rows) * 0.15))):]
+    hold = [r for r in hold if Path(str(r.get("image") or "")).is_file()]
+    if len(hold) <= n:
+        return hold
+    return [hold[int(i * len(hold) / n)] for i in range(n)]
+
+
+def run_vision_leg(predict: Callable[[Dict[str, Any]], Dict[str, Any]], rows: List[Dict[str, Any]], *, db_path: Path = RAG2_DB_PATH,
+                   log: bool = True, session: str = "", vram_sampler: Optional[Callable[[], Optional[int]]] = None,
+                   vram_baseline_mb: Optional[int] = None) -> Dict[str, Any]:
+    """render_rig_views: the Gemma inspector reads a Set-of-Mark sheet / zoom and must name the defect code.
+    Pass = the predicted code equals the reference code. No grammar is applied to this branch (free JSON from a vision
+    prompt), so the forced-token rate is reported as 0.0 with source `not_applicable` and never feeds the cage gate."""
+    from mule_protocol.eval_adapter import normalize_bone, normalize_defect_code
+
+    ok_n = parse_n = bone_n = 0
+    lat_total = 0.0
+    faults: Dict[str, int] = {}
+    used_max: Optional[int] = None
+    for row in rows:
+        try:
+            expected = json.loads(row["messages"][-1]["content"])
+        except Exception:
+            expected = {"code": row.get("error_code"), "locus": None}
+        t0 = time.perf_counter()
+        pred = predict(row)
+        lat = (time.perf_counter() - t0) * 1000.0
+        lat_total += lat
+        if vram_sampler is not None:
+            u = vram_sampler()
+            if u is not None:
+                used_max = u if used_max is None else max(used_max, u)
+        pred = pred if isinstance(pred, dict) else {}
+        parsed = bool(pred)
+        parse_n += int(parsed)
+        passed = parsed and normalize_defect_code(pred.get("code")) == normalize_defect_code(expected.get("code"))
+        ok_n += int(passed)
+        exp_b = normalize_bone((expected.get("locus") or {}).get("entity_or_bone")) if isinstance(expected.get("locus"), dict) else None
+        got_b = normalize_bone((pred.get("locus") or {}).get("entity_or_bone")) if isinstance(pred.get("locus"), dict) else None
+        bone_n += int(got_b == exp_b)
+        if not passed:
+            code = "NO_JSON" if not parsed else "WRONG_CODE"
+            faults[code] = faults.get(code, 0) + 1
+        if log:
+            record_branch_event(tool_branch=VISION_BRANCH, ai_family="local_gemma", model_tier=LOCAL_TIER, rung=1,
+                                pass_at_1=1.0 if passed else 0.0, retry_count=0, latency_ms=lat,
+                                error_code="" if passed else ("NO_JSON" if not parsed else "WRONG_CODE"),
+                                gbnf_forced_token_rate=0.0, session_id=session, db_path=db_path, forced_rate_source="not_applicable")
+    n = len(rows)
+    return {"samples": n, "pass_at_1": round(ok_n / n, 4) if n else 0.0, "pass_after_retry": round(ok_n / n, 4) if n else 0.0,
+            "json_parse_rate": round(parse_n / n, 4) if n else 0.0, "entity_or_bone_accuracy": round(bone_n / n, 4) if n else 0.0,
+            "gbnf_forced_token_rate": 0.0, "forced_rate_source": "not_applicable",
+            "avg_latency_ms": round(lat_total / n, 1) if n else 0.0, "retry_count": 0, "top_faults": faults,
+            "vram_delta_mb": (used_max - vram_baseline_mb) if (used_max is not None and vram_baseline_mb is not None) else None}
+
+
+def run_llama_stage(branches: Tuple[str, ...], per_branch: int, *, db_path: Path = RAG2_DB_PATH, text_gguf: str = DEFAULT_TEXT_GGUF,
+                    vision_gguf: str = DEFAULT_VISION_GGUF, mmproj: str = DEFAULT_MMPROJ, text_port: int = 8080, vision_port: int = 8081,
+                    tol_mb: int = DEFAULT_VRAM_TOLERANCE_MB, max_new_tokens: int = 320, log: bool = True) -> Dict[str, Any]:
+    """Text branches on the :8080 Qwen GGUF first; that server is terminated and VRAM asserted back to its pre-start level
+    BEFORE the :8081 Gemma + mmproj leg starts (render_rig_views); that leg is torn down and asserted the same way."""
+    from mule_protocol.verify_gguf import _vision_gguf_predict
+
+    text_b = tuple(b for b in branches if b in TEXT_OPS)
+    want_vision = VISION_BRANCH in branches
+    unknown = [b for b in branches if b not in TEXT_OPS and b != VISION_BRANCH]
+    if unknown:
+        raise ValueError(f"unknown branches: {unknown}")
+    session = "gauntlet-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    legs: List[Dict[str, Any]] = []
+    card: Dict[str, Any] = {}
+    refs: Dict[str, Any] = {}
+    if text_b:
+        with heavy_leg("text:8080", text_gguf, text_port) as (base, leg):
+            gen = _LlamaGenerator(base, max_new_tokens=max_new_tokens, vram_baseline_mb=leg["vram_baseline_mb"])
+            res = run_gauntlet(gen, branches=text_b, per_branch=per_branch, db_path=db_path, log=log,
+                               model_tag=Path(text_gguf).stem)
+            card.update(res["per_branch"])
+            refs = res["frontier_reference"]
+            leg["branches"] = list(text_b)
+        legs.append(leg)  # leg dict is completed (teardown assertion) when the with-block exits
+    if want_vision:
+        rows = select_vision_rows(per_branch)
+        with heavy_leg("vision:8081", vision_gguf, vision_port, mmproj=mmproj, ctx=8192) as (base, leg):
+            card[VISION_BRANCH] = run_vision_leg(_vision_gguf_predict(base), rows, db_path=db_path, log=log, session=session,
+                                                 vram_sampler=gpu_used_mb, vram_baseline_mb=leg["vram_baseline_mb"])
+            leg["branches"] = [VISION_BRANCH]
+        legs.append(leg)
+    return {"ok": all(l.get("ok") for l in legs), "session": session, "backend": "llama.cpp", "stage": "2A",
+            "text_model": Path(text_gguf).name if text_b else None, "vision_model": Path(vision_gguf).name if want_vision else None,
+            "tasks": sum(v["samples"] for v in card.values()), "per_branch": card, "legs": legs, "frontier_reference": refs,
+            "decoding": "greedy; Pass@1 on the unconstrained completion; forced-token rate = grammar interventions of a "
+                        "real llama.cpp GBNF run (text branches); render_rig_views has no grammar (not_applicable)"}
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Branch gauntlet: 12 tasks per studio_build sub-branch on the local q1 adapter.")
     ap.add_argument("--adapter", default="data/qwen-forge-v1")
     ap.add_argument("--db", default="")
     ap.add_argument("--branches", default=",".join(BRANCHES))
-    ap.add_argument("--per-branch", type=int, default=TASKS_PER_BRANCH)
+    ap.add_argument("--per-branch", "--samples", dest="per_branch", type=int, default=TASKS_PER_BRANCH,
+                    help="samples per branch (--samples is an alias)")
+    ap.add_argument("--backend", choices=["hf", "llama"], default="hf",
+                    help="hf = in-process Unsloth adapter (default); llama = Stage 2A llama.cpp legs (:8080 text, then :8081 vision)")
+    ap.add_argument("--text-gguf", default=DEFAULT_TEXT_GGUF)
+    ap.add_argument("--vision-gguf", default=DEFAULT_VISION_GGUF)
+    ap.add_argument("--mmproj", default=DEFAULT_MMPROJ)
+    ap.add_argument("--text-port", type=int, default=8080)
+    ap.add_argument("--vision-port", type=int, default=8081)
+    ap.add_argument("--vram-tolerance-mb", type=int, default=DEFAULT_VRAM_TOLERANCE_MB,
+                    help="max VRAM above the pre-start level allowed after a server is terminated")
     ap.add_argument("--max-new-tokens", type=int, default=320)
     ap.add_argument("--live", action="store_true", help="accepted for symmetry with the runbook: the run is always against the real adapter")
     ap.add_argument("--dump-tasks", action="store_true", help="print the tasks and exit (no model)")
@@ -354,8 +676,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
     branches = tuple(b for b in args.branches.split(",") if b)
     if args.dump_tasks:
-        print(json.dumps(build_tasks(branches, args.per_branch), indent=1))
+        print(json.dumps(build_tasks(tuple(b for b in branches if b in TEXT_OPS), args.per_branch), indent=1))
         return 0
+    if args.backend == "llama":
+        try:
+            res = run_llama_stage(branches, args.per_branch, db_path=Path(args.db) if args.db else RAG2_DB_PATH,
+                                  text_gguf=args.text_gguf, vision_gguf=args.vision_gguf, mmproj=args.mmproj,
+                                  text_port=args.text_port, vision_port=args.vision_port, tol_mb=args.vram_tolerance_mb,
+                                  max_new_tokens=args.max_new_tokens)
+        except (RuntimeError, FileNotFoundError, ValueError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+            return 4
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(res, indent=2), encoding="utf-8", newline="\n")
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 5
+    unknown = [b for b in branches if b not in TEXT_OPS]
+    if unknown:
+        print(json.dumps({"ok": False, "error": f"unknown or llama-only branches for the hf backend: {unknown}"}))
+        return 2
     adir = Path(args.adapter)
     if not adir.is_dir():
         print(json.dumps({"ok": False, "error": f"adapter not found: {adir}"}))
