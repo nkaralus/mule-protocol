@@ -1,0 +1,24 @@
+{
+  "proposals": [
+    {
+      "tool_branch": "studio_build.compile_geo",
+      "error_code": "FRONTIER_ESCALATE_GEO_BOUNDS",
+      "rule_text": "Compiled geometry stays within the 30 px single-block bounds.",
+      "fix_formula": "bounds_px in [1, 30]",
+      "validator_slot_rules": {},
+      "compile_clamps_default": {
+        "ranges": {
+          "bounds_px": [
+            1.0,
+            30.0
+          ]
+        }
+      },
+      "evidence": {
+        "pass_at_1": 0.3529,
+        "gbnf_forced_token_rate": 0.1371,
+        "sample_count": 17
+      }
+    }
+  ]
+}

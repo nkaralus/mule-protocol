@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -45,6 +46,10 @@ ZFIGHT_SCALES = (0.5, 1.0, 2.0)
 ZFIGHT_EPS = 0.001
 DETACH_OFFSETS = (2.5, 3.0, 4.0, 5.0)
 UV_OVERFLOWS = (16, 32, 48, 64)
+# Round 2 oversampling of the two fault codes Round 1 missed (COPLANAR_Z_FIGHT 0%, VIEWPORT_BOUNDS_CLIP 57%): per model, the
+# gate-verified variant count of the primary bone pair / bone is multiplied by this factor using extra bone pairs / bones.
+OVERSAMPLE_FACTORS = {"COPLANAR_Z_FIGHT": 4.0, "VIEWPORT_BOUNDS_CLIP": 2.5}
+MAX_EXTRA_PAIRS = 24
 
 
 def _cubes_overlap(o1: List[float], s1: List[float], o2: List[float], s2: List[float], eps: float = 1e-4) -> bool:
@@ -413,8 +418,15 @@ def generate_mutations_for_geo(
     render_som: bool = False,
     som_dir: Optional[Path] = None,
     crop_to_locus: bool = False,
+    oversample: Optional[Dict[str, float]] = None,
 ) -> List[Dict[str, Any]]:
-    """Generate and gate-proof 4x-5x counterfactual DPO pairs for a single golden .geo.json."""
+    """Generate and gate-proof 4x-5x counterfactual DPO pairs for a single golden .geo.json.
+
+    `oversample` (default OVERSAMPLE_FACTORS; {} disables) multiplies the gate-verified variant count of COPLANAR_Z_FIGHT
+    (4.0x) and VIEWPORT_BOUNDS_CLIP (2.5x): the primary bone pair / bone is always kept, extra pairs / bones (tag suffix
+    "@<bone idx>") fill the remainder, every one of them still proven by _verify_mutation_gate (MuleValidator +
+    geometry.validate / the coplanar scale sweep / inspect_viewport_bounds_clip)."""
+    factors = OVERSAMPLE_FACTORS if oversample is None else oversample
     geos = model.get("minecraft:geometry") or []
     if not geos or not isinstance(geos[0], dict):
         return []
@@ -451,12 +463,22 @@ def generate_mutations_for_geo(
     if len(cube_bones) >= 2:
         for _pat, tag, m in inject_coplanar_z_fight(model, bone_a=cube_bones[0][0], bone_b=cube_bones[1][0]):
             candidates.append(("COPLANAR_Z_FIGHT", tag, m))
+        if factors.get("COPLANAR_Z_FIGHT", 1.0) > 1.0:
+            extra_pairs = [(i, j) for (i, _a) in cube_bones for (j, _b) in cube_bones
+                           if i != j and (i, j) != (cube_bones[0][0], cube_bones[1][0])][:MAX_EXTRA_PAIRS]
+            for ai, bj in extra_pairs:
+                for _pat, tag, m in inject_coplanar_z_fight(model, bone_a=ai, bone_b=bj):
+                    candidates.append(("COPLANAR_Z_FIGHT", f"{tag}@{ai}-{bj}", m))
 
     # 3. VIEWPORT_BOUNDS_CLIP: Subtype A (UV canvas overflow) + Subtype B (render-box / scale clip)
     if cube_bones:
         b0_idx, _ = cube_bones[0]
         for subtype, tag, m in inject_viewport_bounds_clip(model, bone_index=b0_idx):
             candidates.append(("VIEWPORT_BOUNDS_CLIP", f"{tag}", m))
+        if factors.get("VIEWPORT_BOUNDS_CLIP", 1.0) > 1.0:
+            for bi, _b in cube_bones[1:1 + MAX_EXTRA_PAIRS]:
+                for _subtype, tag, m in inject_viewport_bounds_clip(model, bone_index=bi):
+                    candidates.append(("VIEWPORT_BOUNDS_CLIP", f"{tag}@{bi}", m))
 
     # 4. DETACHED_HIERARCHY (translate child/second bone cube +2.5..+5.0 units off support)
     if len(cube_bones) >= 2:
@@ -547,10 +569,20 @@ def generate_mutations_for_geo(
             clean_som_path = ""
 
     legend = som_pins.bone_legend(model)
+    base_verified: Dict[str, int] = {}   # verified primary variants per oversampled code
+    extra_taken: Dict[str, int] = {}
     for code, tag, mutated in candidates:
         ok_fail, detail = _verify_mutation_gate(mutated, code)
         if not ok_fail:
             continue
+        if code in factors and factors[code] > 1.0:
+            if "@" not in tag:
+                base_verified[code] = base_verified.get(code, 0) + 1
+            else:  # extra variant: only up to ceil(base * factor) - base
+                allowed = int(math.ceil(base_verified.get(code, 0) * factors[code])) - base_verified.get(code, 0)
+                if extra_taken.get(code, 0) >= allowed:
+                    continue
+                extra_taken[code] = extra_taken.get(code, 0) + 1
         bone = changed_bone(model, mutated)  # the real bone the mutation touched (what the Inspector must name)
         tkt = build_shop_ticket(
             layer="L3_VISUAL",
@@ -609,19 +641,9 @@ def generate_mutations_for_geo(
     return accepted
 
 
-def mutate_bedrock_corpus(
-    *,
-    db_path: Path = RAG2_DB_PATH,
-    projects_root: Optional[Path] = None,
-    out_path: Optional[Path] = None,
-    render_som: bool = False,
-    som_dir: Optional[Path] = None,
-    crop_to_locus: bool = False,
-) -> Dict[str, Any]:
-    """Discover golden Bedrock .geo.json models, generate counterfactual mutations, and append to pure_steel_dpo_gates.jsonl."""
-    mults = latest_spatial_multipliers(db_path)
+def discover_models(db_path: Path = RAG2_DB_PATH, projects_root: Optional[Path] = None) -> List[Tuple[str, Dict[str, Any]]]:
+    """Golden Bedrock .geo.json models: forge2 project exports (first 10) plus pure_steel golden payloads (first 20)."""
     models: List[Tuple[str, Dict[str, Any]]] = []
-
     proot = projects_root or (Path.home() / "forge2_projects")
     if proot.is_dir():
         for geo_p in sorted(proot.glob("*/RP/models/entity/*.geo.json"))[:10]:
@@ -629,8 +651,6 @@ def mutate_bedrock_corpus(
                 models.append((geo_p.name, json.loads(geo_p.read_text(encoding="utf-8"))))
             except Exception:
                 continue
-
-    # Also check pure_steel table for golden .geo.json payloads
     conn = ensure_rag2_db(db_path)
     try:
         rows = conn.execute("SELECT id, chosen_args_json FROM pure_steel LIMIT 20").fetchall()
@@ -643,6 +663,25 @@ def mutate_bedrock_corpus(
                 continue
     finally:
         conn.close()
+    return models
+
+
+def mutate_bedrock_corpus(
+    *,
+    db_path: Path = RAG2_DB_PATH,
+    projects_root: Optional[Path] = None,
+    out_path: Optional[Path] = None,
+    render_som: bool = False,
+    som_dir: Optional[Path] = None,
+    crop_to_locus: bool = False,
+) -> Dict[str, Any]:
+    """Discover golden Bedrock .geo.json models, generate counterfactual mutations, and append to pure_steel_dpo_gates.jsonl.
+
+    Models named by the frozen eval holdout (`source_model` on its rows) are skipped entirely: a held-out rig never feeds training."""
+    mults = latest_spatial_multipliers(db_path)
+    from mule_protocol.export_bench import load_holdout_models
+    held_models = load_holdout_models(REPO_ROOT / "data" / "eval_holdout.jsonl")
+    models = [(n, m) for n, m in discover_models(db_path, projects_root) if n not in held_models]
 
     all_pairs: List[Dict[str, Any]] = []
     for name, model in models:
@@ -667,7 +706,9 @@ def mutate_bedrock_corpus(
                     existing_ids.add(json.loads(ln).get("id"))
                 except Exception:
                     pass
-    new_lines = [json.dumps(p, ensure_ascii=False) for p in all_pairs if p["id"] not in existing_ids]
+    from mule_protocol.export_bench import load_holdout_ids
+    held = load_holdout_ids(REPO_ROOT / "data" / "eval_holdout.jsonl")  # leakage guard: a held-out id never reaches the training pool
+    new_lines = [json.dumps(p, ensure_ascii=False) for p in all_pairs if p["id"] not in existing_ids and p["id"] not in held]
     if new_lines:
         with dpo_path.open("a", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(new_lines) + "\n")
@@ -676,6 +717,7 @@ def mutate_bedrock_corpus(
         "ok": True,
         "engine": "bedrock",
         "models_scanned": len(models),
+        "held_out_models_skipped": len(held_models),
         "mutations_generated": len(all_pairs),
         "appended": len(new_lines),
         "out_path": str(dpo_path),

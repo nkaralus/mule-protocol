@@ -22,6 +22,11 @@ LAYERS = ("L1_SYNTAX", "L2_GATE", "L3_VISUAL", "L4_RUNTIME_FIXTURE")
 MIN_OVERALL_IMPROVEMENT = 0.02   # +2.0%
 MAX_LAYER_REGRESSION = 0.01      # -1.0%
 MAX_CANARY_REGRESSION = 0.015    # -1.5%
+# bootstrap_mode: no prior promoted adapter exists on disk (prod == base_model). The candidate is still compared with the
+# base model (+2.0% rule), but may also be promoted on absolute quality alone.
+BOOTSTRAP_MIN_OVERALL = 0.70
+BOOTSTRAP_MIN_L1 = 0.95
+HOLDOUT_TARGET = 64
 
 
 def build_stratified_holdout(
@@ -63,6 +68,7 @@ def evaluate_gate(
     *,
     prod_canary: Optional[float] = None,
     cand_canary: Optional[float] = None,
+    bootstrap: bool = False,
 ) -> Dict[str, Any]:
     prod_overall = float(prod_scores.get("overall", 0.0))
     cand_overall = float(cand_scores.get("overall", 0.0))
@@ -79,21 +85,35 @@ def evaluate_gate(
     if prod_canary is not None and cand_canary is not None:
         canary_drop = round(float(prod_canary) - float(cand_canary), 6)
 
-    approved = (
-        (delta_overall >= MIN_OVERALL_IMPROVEMENT)
-        and not regressions
-        and (canary_drop is None or canary_drop <= MAX_CANARY_REGRESSION)
-    )
+    canary_ok = canary_drop is None or canary_drop <= MAX_CANARY_REGRESSION
+    approved = (delta_overall >= MIN_OVERALL_IMPROVEMENT) and not regressions and canary_ok
+    bootstrap_promoted = False
+    if bootstrap and not approved:
+        # bootstrap_mode: promote cleanly on absolute quality with ZERO layer regression against the base-model baseline
+        strict_regress = [l for l in LAYERS if l in prod_scores and l in cand_scores
+                          and float(cand_scores[l]) < float(prod_scores[l]) - 1e-9]
+        bootstrap_promoted = (cand_overall >= BOOTSTRAP_MIN_OVERALL
+                              and float(cand_scores.get("L1_SYNTAX", 0.0)) >= BOOTSTRAP_MIN_L1
+                              and not strict_regress and canary_ok)
+        approved = bootstrap_promoted
     reasons: List[str] = []
-    if delta_overall < MIN_OVERALL_IMPROVEMENT:
+    if bootstrap_promoted:
+        reasons.append(f"bootstrap_mode: no prior promoted adapter; overall {cand_overall:.4f} >= {BOOTSTRAP_MIN_OVERALL} and "
+                       f"L1_SYNTAX {float(cand_scores.get('L1_SYNTAX', 0.0)):.4f} >= {BOOTSTRAP_MIN_L1} with zero layer regression")
+    elif delta_overall < MIN_OVERALL_IMPROVEMENT:
         reasons.append(f"overall Pass@1 delta {delta_overall:+.4f} < required +{MIN_OVERALL_IMPROVEMENT:.4f}")
-    for reg in regressions:
+        if bootstrap:
+            reasons.append(f"bootstrap_mode: absolute promotion needs overall >= {BOOTSTRAP_MIN_OVERALL}, "
+                           f"L1_SYNTAX >= {BOOTSTRAP_MIN_L1} and zero layer regression")
+    for reg in ([] if bootstrap_promoted else regressions):
         reasons.append(f"layer {reg['layer']} regressed by {reg['drop']:.4f} > {MAX_LAYER_REGRESSION:.4f}")
     if canary_drop is not None and canary_drop > MAX_CANARY_REGRESSION:
         reasons.append(f"canary Pass@1 regressed by {canary_drop:.4f} > {MAX_CANARY_REGRESSION:.4f}")
 
     return {
         "approved": approved,
+        "bootstrap_mode": bool(bootstrap),
+        "bootstrap_promoted": bootstrap_promoted,
         "prod_overall": prod_overall,
         "cand_overall": cand_overall,
         "delta_overall": delta_overall,
@@ -155,9 +175,15 @@ def record_eval_telemetry(
     entity_or_bone_accuracy: float = -1.0,
     canary_delta: Optional[float] = None,
     raw_mule_pass_rate: Optional[float] = None,
+    bootstrap_mode: Optional[bool] = None,
+    holdout_count: Optional[int] = None,
 ) -> None:
     conn = ensure_rag2_db(db_path)
     try:
+        have = {r[1] for r in conn.execute("PRAGMA table_info(adapter_eval_telemetry)")}
+        for col, typ in (("bootstrap_mode", "INTEGER"), ("holdout_count", "INTEGER")):
+            if col not in have:
+                conn.execute(f"ALTER TABLE adapter_eval_telemetry ADD COLUMN {col} {typ}")
         conn.execute(
             """INSERT INTO adapter_eval_telemetry
                (evaluated_at, prod_adapter, cand_adapter, overall_pass_at_1, delta_vs_prod, approved,
@@ -197,6 +223,12 @@ def record_eval_telemetry(
         if raw_mule_pass_rate is not None:
             conn.execute("UPDATE adapter_eval_telemetry SET raw_mule_pass_rate = ? WHERE id = last_insert_rowid()",
                          (float(raw_mule_pass_rate),))
+        if bootstrap_mode is not None:
+            conn.execute("UPDATE adapter_eval_telemetry SET bootstrap_mode = ? WHERE id = last_insert_rowid()",
+                         (1 if bootstrap_mode else 0,))
+        if holdout_count is not None:
+            conn.execute("UPDATE adapter_eval_telemetry SET holdout_count = ? WHERE id = last_insert_rowid()",
+                         (int(holdout_count),))
         conn.commit()
     finally:
         conn.close()
@@ -235,7 +267,11 @@ def run_eval(
     forced_rate_fn: Optional[Callable[[], float]] = None,
     eval_mode: str = "mock",
     raw_rate_fn: Optional[Callable[[], Optional[float]]] = None,
+    bootstrap_mode: Optional[bool] = None,
 ) -> Dict[str, Any]:
+    """`bootstrap_mode` None = auto: on when the production side is the base model (no promoted adapter on disk)."""
+    if bootstrap_mode is None:
+        bootstrap_mode = prod_adapter == BASE_MODEL_LABEL
     hpath = holdout_path or (REPO_ROOT / "data" / "eval_holdout.jsonl")
     spath = sft_path or (REPO_ROOT / "data" / "pure_steel_sft.jsonl")
     cpath = canary_path or (REPO_ROOT / "data" / "canary_bench.jsonl")
@@ -254,7 +290,8 @@ def run_eval(
 
     prod_scores = {k: v for k, v in prod_full.items() if k != "spatial"}
     cand_scores = {k: v for k, v in cand_full.items() if k != "spatial"}
-    verdict = evaluate_gate(prod_scores, cand_scores, prod_canary=prod_canary, cand_canary=cand_canary)
+    verdict = evaluate_gate(prod_scores, cand_scores, prod_canary=prod_canary, cand_canary=cand_canary,
+                            bootstrap=bool(bootstrap_mode))
     forced_rate = float(forced_rate_fn()) if forced_rate_fn is not None else 0.0
     raw_rate = raw_rate_fn() if raw_rate_fn is not None else None
     record_eval_telemetry(
@@ -270,6 +307,8 @@ def run_eval(
         eval_mode=eval_mode,
         canary_delta=(round(cand_canary - prod_canary, 6) if prod_canary is not None and cand_canary is not None else None),
         raw_mule_pass_rate=raw_rate,
+        bootstrap_mode=bool(bootstrap_mode),
+        holdout_count=len(holdout),
     )
     return {
         "eval_mode": eval_mode,
@@ -883,6 +922,237 @@ def refresh_holdout(
                             encoding="utf-8", newline="\n")
     return out
 
+HOLDOUT_PLAN = {"L1_SYNTAX": 12, "L2_GATE": 14, "L3_OTHER": 6,
+                "AABB_INTERSECTION": 8, "COPLANAR_Z_FIGHT": 8, "VIEWPORT_BOUNDS_CLIP": 8, "DETACHED_HIERARCHY": 8}  # = 64
+_HOLDOUT_OTHER_L3 = ("MIRROR_INFLATE_TRAP", "PIVOT_SOCKET_DETACH")  # L3 codes outside the 4 unified spatial ones
+
+
+def _h(key: str) -> str:
+    return hashlib.sha256(str(key).encode()).hexdigest()
+
+
+def spatial_remediation(code: str, target: str) -> str:
+    """Reference PURE_STEEL answer (one-line JSON) for a spatial / L3 counterfactual ticket."""
+    if code == "COPLANAR_Z_FIGHT":
+        obj = {"action": "patch_rig", "op": "translate", "target": target, "code": code,
+               "delta": [0.004, 0.0, 0.0], "min_separation_px": 0.002}
+    elif code == "VIEWPORT_BOUNDS_CLIP":
+        obj = {"action": "patch_rig", "op": "clamp_into_bounds", "target": target, "code": code}
+    elif code == "AABB_INTERSECTION":
+        obj = {"action": "patch_rig", "op": "translate", "target": target, "code": code, "min_clearance_px": 0.0}
+    elif code == "DETACHED_HIERARCHY":
+        obj = {"action": "patch_rig", "op": "reattach_bone", "target": target, "code": code}
+    elif code == "UV_BLEED_OVERLAP":
+        obj = {"action": "patch_rig", "op": "pack_uv_islands", "target": target, "code": code, "margin_px": 1}
+    elif code == "PIVOT_SOCKET_DETACH":
+        obj = {"action": "patch_rig", "op": "snap_pivot_to_parent", "target": target, "code": code}
+    else:  # MIRROR_INFLATE_TRAP
+        obj = {"action": "patch_rig", "op": "clear_mirror_inflate", "target": target, "code": code}
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def _synthetic_l1_rows(n: int, taken_ids: set) -> List[Dict[str, Any]]:
+    """L1_SYNTAX / H_PARAM trajectories for contract violations, built from the forge-2 op schemas (read only).
+
+    The rule text is the real jsonschema message for a deliberately invalid frame (unexpected property, missing required
+    property, wrong type), in the same shape the live H_PARAM trajectories use. Marked synthetic=True."""
+    if n <= 0:
+        return []
+    import jsonschema
+
+    sdir = REPO_ROOT.parent / "bedrock-forge-2" / "schemas" / "studio_ops"
+    out: List[Dict[str, Any]] = []
+    for sp in sorted(sdir.glob("*.schema.json"), key=lambda q: _h(q.name)):
+        try:
+            doc = json.loads(sp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        schema = doc.get("inputs") if isinstance(doc.get("inputs"), dict) else doc
+        op = sp.name[: -len(".schema.json")]
+        props = schema.get("properties") or {}
+        required = list(schema.get("required") or [])
+        valid: Dict[str, Any] = {}
+        variants: List[Tuple[str, Dict[str, Any]]] = [("extra", {"description": "x"})]
+        if required:
+            variants.append(("missing", {}))
+        for k, v in props.items():
+            if isinstance(v, dict) and v.get("type") in ("string", "integer", "number") and k in required:
+                variants.append(("type", {k: ["wrong"]}))
+                break
+        kind, frame = variants[int(_h(op)[:4], 16) % len(variants)]
+        if kind == "missing":
+            frame = {k: _example_for(props.get(k, {})) for k in required[1:]}
+        else:
+            frame = {**{k: _example_for(props.get(k, {})) for k in required}, **frame}
+        errs = sorted(jsonschema.Draft202012Validator(schema).iter_errors(frame), key=lambda e: list(e.path))
+        if not errs:
+            continue
+        e = errs[0]
+        where = "/".join(str(x) for x in e.path) or "<root>"
+        tool = f"mcp_tool_contracts:forge2-op-{op}"
+        rid = f"synth-l1-{_h(op + kind)[:12]}"
+        if rid in taken_ids:
+            continue
+        chosen = {"action": "apply_guard", "tool": tool, "code": "H_PARAM",
+                  "rule": f"Avoid {tool} (H_PARAM) trap: H_PARAM: {where}: {e.message}"[:300]}
+        out.append({"id": rid, "tool_name": tool, "error_code": "H_PARAM", "gate": "H_PARAM", "layer": "L1_SYNTAX",
+                    "chosen": json.dumps(chosen, ensure_ascii=False), "synthetic": True})
+        if len(out) >= n:
+            break
+    return out
+
+
+def _example_for(prop: Dict[str, Any]) -> Any:
+    t = prop.get("type") if isinstance(prop, dict) else None
+    if isinstance(prop, dict) and prop.get("enum"):
+        return prop["enum"][0]
+    return {"string": "x", "integer": 1, "number": 1.0, "boolean": True, "array": [], "object": {}}.get(t, "x")
+
+
+def rebuild_holdout64(
+    *,
+    holdout_path: Optional[Path] = None,
+    sft_path: Optional[Path] = None,
+    dpo_gates_path: Optional[Path] = None,
+    db_path: Path = RAG2_DB_PATH,
+    projects_root: Optional[Path] = None,
+    write: bool = True,
+) -> Dict[str, Any]:
+    """Rebuild data/eval_holdout.jsonl as 64 stratified rows (HOLDOUT_PLAN) and keep them out of every training pool.
+
+    L1_SYNTAX 12 | L2_GATE 14 | other L3_VISUAL 6 | 8 each for AABB_INTERSECTION, COPLANAR_Z_FIGHT, VIEWPORT_BOUNDS_CLIP,
+    DETACHED_HIERARCHY. Real PURE_STEEL trajectories (the previous holdout rows first) fill L1 / L2; L1 is topped up with
+    synthetic H_PARAM rows when the real pool is short. The spatial and other-L3 rows are cut from whole held-out rigs
+    (`source_model`): every counterfactual of such a rig is removed from the DPO pool and the rig is skipped by
+    mutate_spatial, so no sibling mutation of a held-out rig can leak into training. Selection is hash-deterministic."""
+    from mule_protocol import mutate_spatial as MS
+
+    hpath = holdout_path or (REPO_ROOT / "data" / "eval_holdout.jsonl")
+    spath = sft_path or (REPO_ROOT / "data" / "pure_steel_sft.jsonl")
+    dpath = dpo_gates_path or (REPO_ROOT / "data" / "pure_steel_dpo_gates.jsonl")
+
+    def _read(path: Path) -> List[Dict[str, Any]]:
+        return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()] if path.is_file() else []
+
+    old = _read(hpath)
+    old_ids = {r.get("id") for r in old}
+    sft = [r for r in _read(spath) if r.get("id") and r.get("chosen")]
+    real_pool: Dict[str, Dict[str, Any]] = {}
+    for r in old:  # previous holdout rows are re-used verbatim (their ids are already excluded from training)
+        if r.get("id") and r.get("chosen") and r.get("layer") in ("L1_SYNTAX", "L2_GATE"):
+            real_pool[r["id"]] = {**r, "round1_clean": True}
+    for r in sft:
+        real_pool.setdefault(r["id"], r)
+
+    picked: List[Dict[str, Any]] = []
+    taken: set = set()
+
+    def _take(layer: str, n: int) -> int:
+        rows = [r for r in real_pool.values() if (r.get("layer") or "L2_GATE") == layer and r["id"] not in taken]
+        rows.sort(key=lambda r: (r["id"] not in old_ids, _h(r["id"])))
+        by_code: Dict[str, List[Dict[str, Any]]] = {}
+        for r in rows:
+            by_code.setdefault(str(r.get("error_code")), []).append(r)
+        order = sorted(by_code)
+        got = 0
+        while got < n and any(by_code.values()):
+            for c in order:
+                if by_code[c] and got < n:
+                    r = by_code[c].pop(0)
+                    taken.add(r["id"])
+                    picked.append(r if "qwen_chatml" in r else {**build_ticket_holdout_row(r), "round1_clean": False})
+                    got += 1
+        return got
+
+    have_l1 = _take("L1_SYNTAX", HOLDOUT_PLAN["L1_SYNTAX"])
+    synth = _synthetic_l1_rows(HOLDOUT_PLAN["L1_SYNTAX"] - have_l1, taken)
+    for r in synth:
+        taken.add(r["id"])
+        picked.append({**build_ticket_holdout_row(r), "round1_clean": False, "synthetic": True})
+    _take("L2_GATE", HOLDOUT_PLAN["L2_GATE"])
+
+    # spatial + other-L3: cut from whole held-out rigs
+    models = sorted(MS.discover_models(db_path, projects_root), key=lambda nm: _h(nm[0]))
+    need = dict(HOLDOUT_PLAN)
+    held_models: List[str] = []
+    spatial_rows: Dict[str, List[Dict[str, Any]]] = {c: [] for c in HOLDOUT_PLAN if c not in ("L1_SYNTAX", "L2_GATE", "L3_OTHER")}
+    other_rows: List[Dict[str, Any]] = []
+    for name, model in models:
+        recs = MS.generate_mutations_for_geo(model, target_file=name)
+        if not recs:
+            continue
+        held_models.append(name)
+        for rec in recs:
+            code = str(rec["error_code"])
+            if code in spatial_rows:
+                spatial_rows[code].append(rec)
+            elif code in _HOLDOUT_OTHER_L3:
+                other_rows.append(rec)
+        done = all(len(spatial_rows[c]) >= need[c] for c in spatial_rows) and len(other_rows) >= need["L3_OTHER"]
+        if done:
+            break
+
+    def _spread(recs: List[Dict[str, Any]], n: int) -> List[Dict[str, Any]]:
+        recs = sorted(recs, key=lambda r: _h(r["id"]))
+        out, seen_tag = [], set()
+        for r in recs:  # prefer distinct mutation tags, then fill
+            tag = str((r.get("shop_ticket") or {}).get("locus", {}).get("measured", {}).get("mutation", "")).split("@")[0]
+            if tag not in seen_tag:
+                seen_tag.add(tag)
+                out.append(r)
+        out += [r for r in recs if r not in out]
+        return out[:n]
+
+    def _row_from(rec: Dict[str, Any]) -> Dict[str, Any]:
+        code = str(rec["error_code"])
+        target = MS_target(rec)
+        h = build_ticket_holdout_row({
+            "id": rec["id"], "tool_name": "model_validate", "error_code": code, "gate": "mutate_spatial",
+            "layer": "L3_VISUAL", "shop_ticket": rec["shop_ticket"], "chosen": spatial_remediation(code, target)})
+        h["source_model"] = target
+        h["round1_clean"] = False
+        return h
+
+    def MS_target(rec: Dict[str, Any]) -> str:
+        return str(rec["shop_ticket"]["locus"]["target_file"])
+
+    for code, recs in spatial_rows.items():
+        picked.extend(_row_from(r) for r in _spread(recs, HOLDOUT_PLAN[code]))
+    picked.extend(_row_from(r) for r in _spread(other_rows, HOLDOUT_PLAN["L3_OTHER"]))
+
+    # real old L3 rows (UV_BLEED / Z_FIGHTING from issue_hunter) are not kept: the 64 are one consistent, rig-isolated set
+    picked.sort(key=lambda x: (str(x.get("layer")), str(x.get("error_code")), str(x["id"])))
+    strata: Dict[str, int] = {}
+    for r in picked:
+        key = r["layer"] if r["layer"] != "L3_VISUAL" else (_holdout_spatial_code(r) if _holdout_spatial_code(r) in spatial_rows else "L3_OTHER")
+        strata[key] = strata.get(key, 0) + 1
+
+    removed = 0
+    if write:
+        hpath.parent.mkdir(parents=True, exist_ok=True)
+        hpath.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in picked) + "\n", encoding="utf-8", newline="\n")
+        held_set = set(held_models)
+        held_ids = {r["id"] for r in picked}
+        # strip every counterfactual of a held-out rig and every held-out id from all three training pools
+        for pool in (dpath, spath, dpath.with_name("pure_steel_dpo_syntax.jsonl") if dpo_gates_path is None else dpath.with_name("_none_")):
+            if not pool.is_file():
+                continue
+            keep = []
+            for ln in pool.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                rec = json.loads(ln)
+                if rec.get("id") in held_ids or (rec.get("source") == "counterfactual_mutator" and MS_target(rec) in held_set):
+                    removed += 1
+                    continue
+                keep.append(ln)
+            pool.write_text("\n".join(keep) + ("\n" if keep else ""), encoding="utf-8", newline="\n")
+    return {"ok": True, "holdout_path": str(hpath), "count": len(picked), "strata": strata,
+            "target": HOLDOUT_TARGET, "held_out_models": held_models, "training_rows_removed": removed,
+            "synthetic_l1": sum(1 for r in picked if r.get("synthetic")),
+            "reused_previous_rows": sum(1 for r in picked if r["id"] in old_ids)}
+
+
 def _chatml_prompt(row: Dict[str, Any]) -> str:
     full = str(row.get("qwen_chatml") or "")
     marker = "<|im_start|>assistant\n"
@@ -1123,9 +1393,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--verify-gguf", default="", metavar="FILE.gguf",
                         help="GGUF vs HF-adapter parity on the holdout (--mode text|vision; --adapter / --cand = the HF adapter dir); logs adapter_eval_telemetry.")
     parser.add_argument("--mmproj", default="", help="vision projector GGUF for --verify-gguf --mode vision")
+    parser.add_argument("--bootstrap-mode", default="auto", choices=["auto", "on", "off"],
+                        help="auto: on when no promoted adapter exists (prod == base_model). on: also promote at overall >= 0.70, "
+                             "L1_SYNTAX >= 0.95 and zero layer regression.")
+    parser.add_argument("--rebuild-holdout64", action="store_true",
+                        help="Rebuild data/eval_holdout.jsonl as 64 stratified rows (L1/L2/L3 + the 4 spatial codes), remove them from the training pools, and exit.")
     parser.add_argument("--refresh-holdout", action="store_true",
                         help="Rebuild data/eval_holdout.jsonl from the current PURE_STEEL SFT trajectories (shop_ticket/v1 prompts) and exit.")
     args = parser.parse_args(argv)
+
+    if args.rebuild_holdout64:
+        print(json.dumps(rebuild_holdout64(), indent=2))
+        return 0
 
     if args.refresh_holdout:
         hp = Path(args.holdout) if args.holdout else (REPO_ROOT / "data" / "eval_holdout.jsonl")
@@ -1185,6 +1464,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         holdout_path=Path(args.holdout) if args.holdout else None,
         sft_path=Path(args.sft) if args.sft else None,
         db_path=Path(args.db) if args.db else RAG2_DB_PATH,
+        bootstrap_mode={"auto": None, "on": True, "off": False}[args.bootstrap_mode],
     )
     if args.mock:
         res = run_eval(**common)

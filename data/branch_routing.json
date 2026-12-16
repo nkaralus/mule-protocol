@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "updated_at": "2026-12-16T00:47:16.945475+00:00",
+  "updated_at": "2026-12-16T08:52:09.871697+00:00",
   "routing": {
     "env_probe": {
       "quadrant": "Q1",
@@ -37,9 +37,11 @@
     },
     "issue_hunter": {
       "quadrant": "MID",
-      "mode": "hybrid",
+      "mode": "probation",
       "rung": 1,
       "weight_multiplier": 1.0,
+      "min_samples": 10,
+      "sample_count": 38,
       "pass_at_1": 0.8158,
       "gbnf_forced_token_rate": 0.0,
       "calls": 38
@@ -184,14 +186,47 @@
       "gbnf_forced_token_rate": 0.0,
       "calls": 1
     },
-    "studio_build.compile_geo": {
-      "quadrant": "MID",
-      "mode": "hybrid",
+    "studio_build.anim_controller_graph": {
+      "quadrant": "Q2",
+      "mode": "local_caged",
+      "rung": 1,
+      "weight_multiplier": 2.0,
+      "tighten_clamps": true,
+      "pass_at_1": 1.0,
+      "gbnf_forced_token_rate": 0.4774,
+      "calls": 12
+    },
+    "studio_build.anim_keyframe_track": {
+      "quadrant": "Q2",
+      "mode": "local_caged",
+      "rung": 1,
+      "weight_multiplier": 2.0,
+      "tighten_clamps": true,
+      "pass_at_1": 1.0,
+      "gbnf_forced_token_rate": 0.2057,
+      "calls": 12
+    },
+    "studio_build.anim_procedural_cycle": {
+      "quadrant": "Q1",
+      "mode": "local_locked",
       "rung": 1,
       "weight_multiplier": 1.0,
-      "pass_at_1": 0.8,
+      "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 5
+      "calls": 12
+    },
+    "studio_build.compile_geo": {
+      "quadrant": "Q3",
+      "mode": "frontier_escalate",
+      "rung": 2,
+      "weight_multiplier": 1.25,
+      "boost_counterfactual": true,
+      "temper_proposal": true,
+      "min_samples": 10,
+      "sample_count": 17,
+      "pass_at_1": 0.3529,
+      "gbnf_forced_token_rate": 0.1371,
+      "calls": 17
     },
     "studio_build.generate_concept": {
       "quadrant": "Q1",
@@ -204,15 +239,53 @@
       "gbnf_forced_token_rate": 0.0,
       "calls": 4
     },
-    "studio_build.paint_pbr": {
-      "quadrant": "Q3",
-      "mode": "rung2_escalate",
-      "rung": 2,
-      "weight_multiplier": 1.25,
-      "boost_counterfactual": true,
-      "pass_at_1": 0.5,
+    "studio_build.mesh_auto_uv": {
+      "quadrant": "Q1",
+      "mode": "local_locked",
+      "rung": 1,
+      "weight_multiplier": 1.0,
+      "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 4
+      "calls": 12
+    },
+    "studio_build.mesh_bevel_chamfer": {
+      "quadrant": "Q1",
+      "mode": "local_locked",
+      "rung": 1,
+      "weight_multiplier": 1.0,
+      "pass_at_1": 1.0,
+      "gbnf_forced_token_rate": 0.0,
+      "calls": 12
+    },
+    "studio_build.mesh_extrude_taper": {
+      "quadrant": "Q1",
+      "mode": "local_locked",
+      "rung": 1,
+      "weight_multiplier": 1.0,
+      "pass_at_1": 1.0,
+      "gbnf_forced_token_rate": 0.0,
+      "calls": 12
+    },
+    "studio_build.mesh_mirror": {
+      "quadrant": "MID",
+      "mode": "probation",
+      "rung": 1,
+      "weight_multiplier": 1.0,
+      "min_samples": 10,
+      "sample_count": 12,
+      "pass_at_1": 0.8333,
+      "gbnf_forced_token_rate": 0.0,
+      "calls": 12
+    },
+    "studio_build.paint_pbr": {
+      "quadrant": "Q2",
+      "mode": "local_caged",
+      "rung": 1,
+      "weight_multiplier": 2.0,
+      "tighten_clamps": true,
+      "pass_at_1": 0.875,
+      "gbnf_forced_token_rate": 0.1583,
+      "calls": 16
     },
     "studio_build.refine_detail_passes": {
       "quadrant": "MID",
@@ -257,6 +330,20 @@
       "calls": 5
     }
   },
-  "caged_branches": [],
-  "alerts": []
+  "caged_branches": [
+    "studio_build.anim_controller_graph",
+    "studio_build.anim_keyframe_track",
+    "studio_build.paint_pbr"
+  ],
+  "alerts": [],
+  "local_locked": [
+    "studio_build.anim_procedural_cycle",
+    "studio_build.mesh_auto_uv",
+    "studio_build.mesh_bevel_chamfer",
+    "studio_build.mesh_extrude_taper"
+  ],
+  "frontier_escalate": [
+    "studio_build.compile_geo"
+  ],
+  "clamp_proposals_path": "C:\\Users\\Nkara\\mule-protocol\\data\\branch_clamp_proposals.json"
 }

@@ -88,7 +88,7 @@ def test_holdout_ids_never_reach_any_training_set(tmp_path: Path) -> None:
 
 def test_checked_in_holdout_ids_are_a_real_guard() -> None:
     ids = export_bench.load_holdout_ids(Path(__file__).resolve().parent.parent / "data" / "eval_holdout.jsonl")
-    assert ids and all(i.startswith("pure-") for i in ids)
+    assert ids and all(i.startswith(("pure-", "mut-", "synth-l1-")) for i in ids)
     assert export_bench.load_holdout_ids(Path("missing.jsonl")) == set()
 
 

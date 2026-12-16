@@ -25,7 +25,24 @@ def classify_quadrant(pass_at_1: float, forced_rate: float, sample_count: Option
     local_locked needs pass_at_1 >= 0.85, forced_rate <= 0.15 AND sample_count >= MIN_SAMPLES_FOR_LOCK.
     A Q1 branch with fewer samples stays in probation (rung 1, unlocked) until enough live runs accumulate.
     sample_count=None skips the sample check (legacy two-argument callers).
+
+    Round 2 promotion rule, enforced once sample_count >= MIN_SAMPLES_FOR_LOCK:
+      pass_at_1 >= 0.85 and gbnf_forced_token_rate <= 0.15  -> local_locked
+      0.65 <= pass_at_1 < 0.85                              -> probation
+      pass_at_1 < 0.65                                      -> frontier_escalate (+ temper_schema clamp proposal)
+    (pass_at_1 >= 0.85 with a forced rate > 0.15 stays local_caged.)
     """
+    if sample_count is not None and sample_count >= MIN_SAMPLES_FOR_LOCK:
+        if 0.65 <= pass_at_1 < 0.85:
+            return {"quadrant": "MID", "mode": "probation", "rung": 1, "weight_multiplier": 1.0,
+                    "min_samples": MIN_SAMPLES_FOR_LOCK, "sample_count": int(sample_count)}
+        if pass_at_1 < 0.65:
+            pol = {"quadrant": "Q3" if forced_rate <= 0.15 else "Q4", "mode": "frontier_escalate", "rung": 2,
+                   "weight_multiplier": 1.25 if forced_rate <= 0.15 else 1.5, "boost_counterfactual": True,
+                   "temper_proposal": True, "min_samples": MIN_SAMPLES_FOR_LOCK, "sample_count": int(sample_count)}
+            if forced_rate > 0.15:
+                pol["alert"] = "MISSING_JIG_ALERT"
+            return pol
     if pass_at_1 >= 0.85 and forced_rate <= 0.15:
         if sample_count is not None and sample_count < MIN_SAMPLES_FOR_LOCK:
             return {
@@ -68,6 +85,8 @@ def compile_branch_policy(
     *,
     db_path: Path = RAG2_DB_PATH,
     out_paths: Optional[List[Path]] = None,
+    sync_forge2: bool = False,
+    proposals_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Read branch_telemetry & gauntlet_telemetry and compile data/branch_routing.json across Q1..Q4."""
     conn = ensure_rag2_db(db_path)
@@ -75,7 +94,7 @@ def compile_branch_policy(
     try:
         for branch, avg_p1, avg_rate, cnt in conn.execute(
             """SELECT tool_branch, AVG(pass_at_1), AVG(gbnf_forced_token_rate), COUNT(*)
-               FROM branch_telemetry GROUP BY tool_branch"""
+               FROM branch_telemetry WHERE COALESCE(model_tier, '') != 'frontier_reference' GROUP BY tool_branch"""
         ).fetchall():
             agg[branch] = {"p1": float(avg_p1 or 0.0), "rate": float(avg_rate or 0.0), "n": int(cnt)}
 
@@ -126,8 +145,18 @@ def compile_branch_policy(
     if targets is None:
         targets = [REPO_ROOT / "data" / "branch_routing.json"]
         bf2_data = REPO_ROOT.parent / "bedrock-forge-2" / "data"
-        if (REPO_ROOT.parent / "bedrock-forge-2").is_dir():
+        if sync_forge2 and (REPO_ROOT.parent / "bedrock-forge-2").is_dir():  # opt-in: this repo never writes into forge-2 unasked
             targets.append(bf2_data / "branch_routing.json")
+    escalated = sorted(b for b, pol in routing.items() if pol.get("mode") == "frontier_escalate")
+    doc["local_locked"] = sorted(b for b, pol in routing.items() if pol.get("mode") == "local_locked")
+    doc["frontier_escalate"] = escalated
+    if escalated:  # temper_schema clamp proposals for every escalated branch (reviewed / applied via temper_schema, never auto-applied here)
+        from mule_protocol.temper_schema import branch_clamp_proposals
+        props = branch_clamp_proposals({b: routing[b] for b in escalated})
+        ppath = proposals_path or (REPO_ROOT / "data" / "branch_clamp_proposals.json")
+        ppath.parent.mkdir(parents=True, exist_ok=True)
+        ppath.write_text(json.dumps({"proposals": props}, indent=2), encoding="utf-8", newline="\n")
+        doc["clamp_proposals_path"] = str(ppath)
     for p in targets:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(doc, indent=2), encoding="utf-8", newline="\n")
@@ -139,8 +168,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="4-Quadrant gbnf_forced_token_rate Policy Compiler.")
     parser.add_argument("--db", default="")
     parser.add_argument("--out", default="")
+    parser.add_argument("--compile", action="store_true", help="accepted for symmetry with the docs; compiling is the default action")
+    parser.add_argument("--sync-forge2", action="store_true", help="also write bedrock-forge-2/data/branch_routing.json (off by default)")
     args = parser.parse_args(argv)
     res = compile_branch_policy(
+        sync_forge2=args.sync_forge2,
         db_path=Path(args.db) if args.db else RAG2_DB_PATH,
         out_paths=[Path(args.out)] if args.out else None,
     )

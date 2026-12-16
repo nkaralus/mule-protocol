@@ -68,6 +68,28 @@ def load_holdout_ids(path: Path) -> set:
     return ids
 
 
+def load_holdout_models(path: Path) -> set:
+    """Source rig names (`source_model`) the frozen holdout was cut from: those rigs never feed a training pool."""
+    out: set = set()
+    if path.is_file():
+        for ln in path.read_text(encoding="utf-8").splitlines():
+            try:
+                m = json.loads(ln).get("source_model") if ln.strip() else None
+            except (ValueError, AttributeError):
+                continue
+            if m:
+                out.add(str(m))
+    return out
+
+
+def cf_source_model(rec: Dict[str, Any]) -> str:
+    """Golden rig a counterfactual row was cut from (shop_ticket.locus.target_file)."""
+    try:
+        return str(rec["shop_ticket"]["locus"]["target_file"])
+    except (KeyError, TypeError):
+        return ""
+
+
 def _stable(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
@@ -337,6 +359,7 @@ def export_all(
     odir.mkdir(parents=True, exist_ok=True)
     # Leakage guard: no eval_holdout.jsonl id (round1_clean ones included) may reach any training dataset.
     held_ids = load_holdout_ids(holdout_path or (odir / "eval_holdout.jsonl"))
+    held_models = load_holdout_models(holdout_path or (odir / "eval_holdout.jsonl"))  # rigs the 64-row holdout was cut from
     sft_path = odir / "pure_steel_sft.jsonl"
     dpo_syn_path = odir / "pure_steel_dpo_syntax.jsonl"
     dpo_gate_path = odir / "pure_steel_dpo_gates.jsonl"
@@ -468,7 +491,7 @@ def export_all(
                 continue
             if isinstance(rec, dict) and rec.get("source") == "counterfactual_mutator":
                 key = counterfactual_key(rec)
-                if key not in seen_cf and str(rec.get("id")) not in held_ids:
+                if key not in seen_cf and str(rec.get("id")) not in held_ids and cf_source_model(rec) not in held_models:
                     seen_cf.add(key)
                     if isinstance(rec.get("shop_ticket"), dict):  # old rows carried the slot-block prompt: re-render
                         rec["prompt"] = remediation_messages(ticket_for_row({"shop_ticket": rec["shop_ticket"]}),
@@ -490,7 +513,7 @@ def export_all(
                 rec = json.loads(ln) if ln.strip() else None
             except json.JSONDecodeError:
                 continue
-            if isinstance(rec, dict) and rec.get("source") == "counterfactual_mutator" and str(rec.get("id")) not in held_ids:
+            if isinstance(rec, dict) and rec.get("source") == "counterfactual_mutator" and str(rec.get("id")) not in held_ids and cf_source_model(rec) not in held_models:
                 key = counterfactual_key(rec)
                 if key not in seen_v:
                     seen_v.add(key)
@@ -576,10 +599,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--real-share", type=float, default=ROUND2_REAL_SHARE, help="Real share of the Round 2 mix.")
     parser.add_argument("--preserve-counterfactuals", action=argparse.BooleanOptionalAction, default=True,
                         help="Keep counterfactual_mutator rows already in pure_steel_dpo_gates.jsonl (default on).")
+    parser.add_argument("--rebuild-holdout64", action="store_true",
+                        help="Rebuild data/eval_holdout.jsonl as 64 stratified rows (see eval_adapter.rebuild_holdout64) and exit.")
     parser.add_argument("--holdout", default="", help="eval_holdout.jsonl whose ids are excluded from every training set.")
     parser.add_argument("--reset-pool", action="store_true",
                         help="Wipe the counterfactual pool: overrides --preserve-counterfactuals.")
     args = parser.parse_args(argv)
+
+    if args.rebuild_holdout64:
+        from mule_protocol.eval_adapter import rebuild_holdout64
+        print(json.dumps(rebuild_holdout64(), indent=2))
+        return 0
 
     res = export_all(
         db_path=Path(args.db) if args.db else RAG2_DB_PATH,

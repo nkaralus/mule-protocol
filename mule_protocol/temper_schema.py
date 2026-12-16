@@ -66,6 +66,46 @@ def vehicle_rig_clamp_proposals() -> List[Dict[str, Any]]:
     ]
 
 
+_BRANCH_CLAMPS = (  # (branch prefix, error_code suffix, rule, fix, ranges): clamps that narrow what a failing local branch may emit
+    ("mesh_", "MESH_PLANE_SEPARATION", "Mesh ops keep coplanar plane separation >= 0.002 px and every box inside the UV canvas.",
+     "min_plane_separation_px >= 0.002; uv_overflow_px == 0", {"min_plane_separation_px": [0.002, 64.0], "uv_overflow_px": [0.0, 0.0]}),
+    ("anim_", "ANIM_ROTATION_ENVELOPE", "Procedural / keyframed rotations stay inside the joint envelope.",
+     "rotation_deg in [-180, 180]; cycle_seconds in [0.25, 10]", {"rotation_deg": [-180.0, 180.0], "cycle_seconds": [0.25, 10.0]}),
+    ("paint_pbr", "PBR_CHANNEL_RANGE", "MERS channels are integers in 0..255 and a colour map is always present.",
+     "mers_channel in [0, 255]", {"mers_channel": [0.0, 255.0]}),
+    ("compile_geo", "GEO_BOUNDS", "Compiled geometry stays within the 30 px single-block bounds.",
+     "bounds_px in [1, 30]", {"bounds_px": [1.0, 30.0]}),
+)
+
+
+def branch_clamp_proposals(escalated: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Schema-tightening proposals (apply_proposals format) for branches the policy escalated to a frontier model.
+
+    One proposal per escalated branch: the clamp family is picked by branch-name prefix, else a generic
+    min_pivot_clearance clamp. Nothing is applied here: apply_proposals / temper_schema_and_weights replay the
+    historical PURE_STEEL assets and the canary drift gate before any clamp is committed."""
+    out: List[Dict[str, Any]] = []
+    for branch in sorted(escalated):
+        pol = escalated[branch]
+        base = branch.split(".")[-1]
+        for prefix, suffix, rule, fix, ranges in _BRANCH_CLAMPS:
+            if base.startswith(prefix):
+                break
+        else:
+            suffix, rule, fix, ranges = "GENERIC_CLEARANCE", "Pivot-to-AABB clearance must be at least 0.05.", "min_pivot_clearance >= 0.05", {"min_pivot_clearance": [0.05, 1.0e6]}
+        out.append({
+            "tool_branch": branch,
+            "error_code": f"FRONTIER_ESCALATE_{suffix}",
+            "rule_text": rule,
+            "fix_formula": fix,
+            "validator_slot_rules": {},
+            "compile_clamps_default": {"ranges": ranges},
+            "evidence": {"pass_at_1": pol.get("pass_at_1"), "gbnf_forced_token_rate": pol.get("gbnf_forced_token_rate"),
+                         "sample_count": pol.get("calls")},
+        })
+    return out
+
+
 def merge_vehicle_proposals(proposals_path: Optional[Path] = None) -> Dict[str, Any]:
     """Existing proposals document (default data/schema_tightening_proposals.json) plus the vehicle clamps (no dupes)."""
     ppath = proposals_path or (REPO_ROOT / "data" / "schema_tightening_proposals.json")
