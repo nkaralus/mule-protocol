@@ -571,9 +571,10 @@ def run_vision_leg(predict: Callable[[Dict[str, Any]], Dict[str, Any]], rows: Li
     """render_rig_views: the Gemma inspector reads a Set-of-Mark sheet / zoom and must name the defect code.
     Pass = the predicted code equals the reference code. No grammar is applied to this branch (free JSON from a vision
     prompt), so the forced-token rate is reported as 0.0 with source `not_applicable` and never feeds the cage gate."""
-    from mule_protocol.eval_adapter import normalize_bone, normalize_defect_code
+    from mule_protocol.eval_adapter import normalize_bone, normalize_defect_code, vision_code_in_enum
 
     ok_n = parse_n = bone_n = 0
+    misses: List[Dict[str, Any]] = []  # per-sample expected vs predicted trace for every miss (nothing else records it)
     lat_total = 0.0
     faults: Dict[str, int] = {}
     used_max: Optional[int] = None
@@ -599,18 +600,21 @@ def run_vision_leg(predict: Callable[[Dict[str, Any]], Dict[str, Any]], rows: Li
         got_b = normalize_bone((pred.get("locus") or {}).get("entity_or_bone")) if isinstance(pred.get("locus"), dict) else None
         bone_n += int(got_b == exp_b)
         if not passed:
-            code = "NO_JSON" if not parsed else "WRONG_CODE"
+            code = "NO_JSON" if not parsed else ("WRONG_CODE" if vision_code_in_enum(pred.get("code")) else "OUT_OF_ENUM")
             faults[code] = faults.get(code, 0) + 1
+            misses.append({"id": row.get("id"), "view": row.get("view"), "fault": code,
+                           "expected_code": normalize_defect_code(expected.get("code")) or "CLEAN",
+                           "predicted_code": normalize_defect_code(pred.get("code")) or "CLEAN" if parsed else None})
         if log:
             record_branch_event(tool_branch=VISION_BRANCH, ai_family="local_gemma", model_tier=LOCAL_TIER, rung=1,
                                 pass_at_1=1.0 if passed else 0.0, retry_count=0, latency_ms=lat,
-                                error_code="" if passed else ("NO_JSON" if not parsed else "WRONG_CODE"),
+                                error_code="" if passed else ("NO_JSON" if not parsed else ("WRONG_CODE" if vision_code_in_enum(pred.get("code")) else "OUT_OF_ENUM")),
                                 gbnf_forced_token_rate=0.0, session_id=session, db_path=db_path, forced_rate_source="not_applicable")
     n = len(rows)
     return {"samples": n, "pass_at_1": round(ok_n / n, 4) if n else 0.0, "pass_after_retry": round(ok_n / n, 4) if n else 0.0,
             "json_parse_rate": round(parse_n / n, 4) if n else 0.0, "entity_or_bone_accuracy": round(bone_n / n, 4) if n else 0.0,
             "gbnf_forced_token_rate": 0.0, "forced_rate_source": "not_applicable",
-            "avg_latency_ms": round(lat_total / n, 1) if n else 0.0, "retry_count": 0, "top_faults": faults,
+            "avg_latency_ms": round(lat_total / n, 1) if n else 0.0, "retry_count": 0, "top_faults": faults, "misses": misses,
             "vram_delta_mb": (used_max - vram_baseline_mb) if (used_max is not None and vram_baseline_mb is not None) else None}
 
 

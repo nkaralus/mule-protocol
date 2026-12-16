@@ -155,15 +155,18 @@ def verify_text(gguf: str, adapter: str, *, db: Optional[Path] = None, port: int
     return res
 
 
-def _vision_gguf_predict(base: str, max_tokens: int = 200) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+def _vision_gguf_predict(base: str, max_tokens: int = 200, grammar: Optional[str] = None) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
     def pred(row: Dict[str, Any]) -> Dict[str, Any]:
         spec = row.get("neutral_spec") or E._neutral_spec_from_row(row)
         blind = E.build_blind_vision_prompt(str(row["image"]), spec, row.get("legend"), row.get("view") or "sheet")
         b64 = base64.b64encode(Path(blind["image"]).read_bytes()).decode()
         msg = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}},
                                             {"type": "text", "text": E.vision_prompt_text(blind)}]}]
-        raw = _post(base + "/v1/chat/completions", {"messages": msg, "temperature": 0, "top_k": 1, "max_tokens": max_tokens,
-                                                       "chat_template_kwargs": {"enable_thinking": False}})  # HF path prompts without thinking
+        body = {"messages": msg, "temperature": 0, "top_k": 1, "max_tokens": max_tokens,
+                "chat_template_kwargs": {"enable_thinking": False}}  # HF path prompts without thinking
+        if grammar:  # opt-in closed code enum (constrain.vision_response_gbnf); off for the unconstrained Stage 2A leg
+            body["grammar"] = grammar
+        raw = _post(base + "/v1/chat/completions", body)
         return E.parse_vision_response(raw["choices"][0]["message"]["content"])[0]
     return pred
 

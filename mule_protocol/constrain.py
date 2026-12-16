@@ -27,7 +27,7 @@ BF2_SRC = REPO_ROOT.parent / "bedrock-forge-2" / "src"
 
 __all__ = [
     "compile_session_gbnf", "compile_session_gbnf_report", "numeric_range_rule", "bones_from_geo",
-    "ZFIGHT_STEP", "ZFIGHT_MAX_OFFSET", "OPEN_UPPER", "MAX_FILE_ENUM",
+    "ZFIGHT_STEP", "ZFIGHT_MAX_OFFSET", "OPEN_UPPER", "MAX_FILE_ENUM", "vision_response_gbnf",
 ]
 
 ZFIGHT_STEP = 0.005          # Z-fight clearance grid: strictly above the 0.001 coplanar threshold
@@ -429,3 +429,25 @@ def compile_session_gbnf(
 ) -> str:
     """Session-exact GBNF string for one shop ticket (see module docstring)."""
     return compile_session_gbnf_report(ticket, geo_json_path, bus_db_path, clamps_path)["grammar"]
+
+
+def vision_response_gbnf(codes: Sequence[str], bones: Sequence[str] = ()) -> str:
+    """GBNF for the render_rig_views reply: {"verdict": ..., "code": <closed enum>, "locus": {"entity_or_bone": ...}}.
+
+    `codes` is the closed defect-code set (eval_adapter.VISION_ENUM_CODES). `bones` (the legend's bone names) pins the
+    locus to the legend plus "none"; empty means any JSON string. Opt-in for llama.cpp's `grammar` field; the Stage 2A
+    vision leg still runs unconstrained."""
+    if not codes:
+        raise ValueError("vision_response_gbnf needs at least one code")
+    code_alt = " | ".join(_jlit(c) for c in codes)
+    bone_alt = " | ".join(_jlit(b) for b in list(bones) + ["none"]) if bones else 'string'
+    return "\n".join([
+        'root ::= "{" ws "\\"verdict\\"" ws ":" ws verdict ws "," ws "\\"code\\"" ws ":" ws code ws "," ws '
+        '"\\"locus\\"" ws ":" ws "{" ws "\\"entity_or_bone\\"" ws ":" ws bone ws "}" ws "}"',
+        'verdict ::= ' + _jlit("APPROVE") + " | " + _jlit("REJECT"),
+        "code ::= " + code_alt,
+        "bone ::= " + bone_alt,
+        'string ::= "\\"" [^"\\\\\\n]* "\\""',
+        "ws ::= [ \\t\\n]*",
+        "",
+    ]).replace("\n", "\n")

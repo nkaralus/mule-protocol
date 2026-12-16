@@ -374,8 +374,30 @@ _CODE_ALIASES = {
     "DETACHED": "DETACHED_HIERARCHY", "FLOATING": "DETACHED_HIERARCHY", "ORPHAN": "HIERARCHY_CYCLE_OR_ORPHAN",
     "PIVOT_DETACH": "PIVOT_SOCKET_DETACH", "MIRROR_INFLATE": "MIRROR_INFLATE_TRAP", "UV_BLEED": "UV_BLEED_OVERLAP",
     "NONE": None, "NULL": None, "N/A": None, "": None, "CLEAN": None,
+    "HIERARCHY_CYCLE_OR_ORPHAN": "DETACHED_HIERARCHY", "EYE_RELIEF": "EYE_RELIEF_VIOLATION",
 }
+# Engine ticket codes (constrain.CODE_ALIASES: COPLANAR_Z_FIGHT <- Z_FIGHTING, VIEWPORT_BOUNDS_CLIP <- SCALE_BOUND_FAIL) are
+# the same fault under the bus's own name; the single source of truth is constrain, so a vision answer in either vocabulary
+# grades the same.
+from mule_protocol.constrain import CODE_ALIASES as _ENGINE_CODE_ALIASES  # noqa: E402
+for _canon, _als in _ENGINE_CODE_ALIASES.items():
+    for _a in _als:
+        _CODE_ALIASES.setdefault(_a, _canon)
+
+# The closed answer set for render_rig_views (None = CLEAN after normalize_defect_code). The first six are the R&D contract;
+# the last three are the engine codes present in data/pure_steel_vision_sft.jsonl (21 of 292 rows), kept so those rows stay
+# answerable. Anything else is OUT_OF_ENUM, not merely a wrong code.
+VISION_ENUM_CODES = (
+    "CLEAN", "AABB_INTERSECTION", "COPLANAR_Z_FIGHT", "VIEWPORT_BOUNDS_CLIP", "DETACHED_HIERARCHY", "EYE_RELIEF_VIOLATION",
+    "PIVOT_SOCKET_DETACH", "MIRROR_INFLATE_TRAP", "UV_BLEED_OVERLAP",
+)
 _FENCE = re.compile(r"```(?:json|JSON)?\s*|```")
+
+
+def vision_code_in_enum(code: Any) -> bool:
+    """True when `code` (raw or normalized) folds onto VISION_ENUM_CODES; None / CLEAN count as CLEAN."""
+    c = normalize_defect_code(code)
+    return c is None or c in VISION_ENUM_CODES
 
 
 def normalize_defect_code(code: Any) -> Optional[str]:
