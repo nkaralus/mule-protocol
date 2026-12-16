@@ -24,7 +24,7 @@ def _seed(tmp_path: Path, canary_delta: float | None = None, miss: float = 0.5) 
                      (f"b{i}", tool, repo))
         conn.execute(
             "INSERT INTO pure_steel (id, bloom_id, tool_name, error_code, title, root_cause_rule, chosen_args_json,"
-            " rejected_args_json, promoted_at) VALUES (?,?,?,?,'t','r','{\"ok\":1}','{\"bad\":1}','2026-12-14')",
+            " rejected_args_json, promoted_at) VALUES (?,?,?,?,'t','r','{\"action\":\"patch_rig\",\"op\":\"clamp_into_bounds\",\"target\":\"m.geo.json\",\"code\":\"VIEWPORT_BOUNDS_CLIP\"}','{\"bad\":1}','2026-12-14')",
             (f"p{i}", f"b{i}", tool, code))
     conn.execute(
         "INSERT INTO adapter_eval_telemetry (evaluated_at, prod_adapter, cand_adapter, overall_pass_at_1, delta_vs_prod,"

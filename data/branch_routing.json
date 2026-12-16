@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "updated_at": "2026-12-16T16:19:51.924151+00:00",
+  "updated_at": "2026-12-16T18:37:29.320644+00:00",
   "routing": {
     "env_probe": {
       "quadrant": "Q1",
@@ -211,9 +211,9 @@
       "weight_multiplier": 1.0,
       "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 12,
+      "calls": 24,
       "forced_rate_basis": "hf_estimate_ignored",
-      "gbnf_forced_token_rate_hf_estimate": 0.4774
+      "gbnf_forced_token_rate_hf_estimate": 0.4863
     },
     "studio_build.anim_keyframe_track": {
       "quadrant": "Q1",
@@ -222,7 +222,7 @@
       "weight_multiplier": 1.0,
       "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 12,
+      "calls": 24,
       "forced_rate_basis": "hf_estimate_ignored",
       "gbnf_forced_token_rate_hf_estimate": 0.2057
     },
@@ -233,7 +233,7 @@
       "weight_multiplier": 1.0,
       "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 12,
+      "calls": 24,
       "forced_rate_basis": "hf_estimate_ignored",
       "gbnf_forced_token_rate_hf_estimate": 0.0
     },
@@ -245,10 +245,10 @@
       "boost_counterfactual": true,
       "temper_proposal": true,
       "min_samples": 10,
-      "sample_count": 17,
-      "pass_at_1": 0.3529,
+      "sample_count": 29,
+      "pass_at_1": 0.2069,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 17,
+      "calls": 29,
       "forced_rate_basis": "llama_cpp_gbnf"
     },
     "studio_build.generate_concept": {
@@ -270,7 +270,7 @@
       "weight_multiplier": 1.0,
       "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 12,
+      "calls": 24,
       "forced_rate_basis": "hf_estimate_ignored",
       "gbnf_forced_token_rate_hf_estimate": 0.0
     },
@@ -281,7 +281,7 @@
       "weight_multiplier": 1.0,
       "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 12,
+      "calls": 24,
       "forced_rate_basis": "hf_estimate_ignored",
       "gbnf_forced_token_rate_hf_estimate": 0.0
     },
@@ -292,20 +292,18 @@
       "weight_multiplier": 1.0,
       "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 12,
+      "calls": 24,
       "forced_rate_basis": "hf_estimate_ignored",
       "gbnf_forced_token_rate_hf_estimate": 0.0
     },
     "studio_build.mesh_mirror": {
-      "quadrant": "MID",
-      "mode": "probation",
+      "quadrant": "Q1",
+      "mode": "local_locked",
       "rung": 1,
       "weight_multiplier": 1.0,
-      "min_samples": 10,
-      "sample_count": 12,
-      "pass_at_1": 0.8333,
+      "pass_at_1": 0.9167,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 12,
+      "calls": 24,
       "forced_rate_basis": "hf_estimate_ignored",
       "gbnf_forced_token_rate_hf_estimate": 0.0
     },
@@ -314,9 +312,9 @@
       "mode": "local_locked",
       "rung": 1,
       "weight_multiplier": 1.0,
-      "pass_at_1": 0.875,
+      "pass_at_1": 0.9286,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 16,
+      "calls": 28,
       "forced_rate_basis": "llama_cpp_gbnf"
     },
     "studio_build.refine_detail_passes": {
@@ -375,6 +373,7 @@
     "studio_build.mesh_auto_uv",
     "studio_build.mesh_bevel_chamfer",
     "studio_build.mesh_extrude_taper",
+    "studio_build.mesh_mirror",
     "studio_build.paint_pbr"
   ],
   "frontier_escalate": [

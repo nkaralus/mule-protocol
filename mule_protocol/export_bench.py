@@ -24,7 +24,7 @@ from bridge.rag2_store import RAG2_DB_PATH, ensure_rag2_db  # noqa: E402
 from mule import load_spec  # noqa: E402
 from mule.prompt import build_messages  # noqa: E402
 from mule_protocol.branch_policy import CAGED_WEIGHT, load_caged_keys  # noqa: E402
-from mule_protocol.eval_adapter import latest_spatial_multipliers  # noqa: E402
+from mule_protocol.eval_adapter import latest_spatial_multipliers, raw_remediation_pass  # noqa: E402
 from mule_protocol.ticket import UNIFIED_SPATIAL_CODES, map_spatial_fault_code  # noqa: E402
 from mule_protocol.ticket_prompt import chatml, remediation_messages, ticket_for_row  # noqa: E402
 
@@ -476,10 +476,15 @@ def export_all(
     gate_records: List[Dict[str, Any]] = []
     seen_ids = set()
 
+    dpo_skipped_non_patch: List[str] = []
+
     def _add_dpo(rid: str, tool: str, ecode: str, rule: str, rej: str, ch: str, afam: str, bfam: str, ifam: str, src: str = "") -> None:
         if rid in seen_ids:
             return
         seen_ids.add(rid)
+        if infer_layer(ecode) != "L1_SYNTAX" and (ch or "").strip() not in ("", "{}") and not raw_remediation_pass(ch):  # gate rows: chosen must be the remediation patch eval_adapter scores, never tool args / raw geo
+            dpo_skipped_non_patch.append(rid)
+            return
         layer = infer_layer(ecode)
         weight = compute_curriculum_weight(
             layer, ai_family=afam, builder_ai_family=bfam, inspector_ai_family=ifam,
@@ -630,6 +635,7 @@ def export_all(
         "vision_zoom_unavailable": vision["zoom_unavailable"],
         "holdout_ids_excluded": len(held_ids),
         "counterfactuals_dropped_no_patch": cf_dropped_no_patch,
+        "dpo_real_skipped_non_patch": len(dpo_skipped_non_patch),
         "dpo_syntax_real_l1": n_real_l1,
     }
 

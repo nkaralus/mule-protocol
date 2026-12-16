@@ -18,7 +18,7 @@ def _db(tmp_path: Path) -> Path:
     db = tmp_path / "rag2.sqlite"
     conn = ensure_rag2_db(db)
     conn.execute("INSERT INTO pure_steel (id, tool_name, error_code, title, root_cause_rule, chosen_args_json,"
-                 " rejected_args_json, promoted_at) VALUES ('p0','t','L2_GATE_X','t','r','{\"a\":1}','{\"b\":1}','2026-12-14')")
+                 " rejected_args_json, promoted_at) VALUES ('p0','t','L2_GATE_X','t','r','{\"action\":\"patch_rig\",\"op\":\"clamp_into_bounds\",\"target\":\"m.geo.json\",\"code\":\"VIEWPORT_BOUNDS_CLIP\"}','{\"b\":1}','2026-12-14')")
     conn.commit()
     conn.close()
     return db

@@ -1,37 +1,35 @@
 {
   "ok": true,
-  "session": "gauntlet-20261216T082227",
+  "session": "gauntlet-20261216T182500",
   "model_tag": "qwen-forge-v1",
   "tasks": 108,
   "per_branch": {
     "compile_geo": {
       "samples": 12,
-      "pass_at_1": 0.1667,
-      "pass_after_retry": 0.1667,
-      "gbnf_forced_token_rate": 0.2019,
-      "avg_latency_ms": 11390.0,
-      "retry_count": 20,
+      "pass_at_1": 0.0,
+      "pass_after_retry": 0.0,
+      "gbnf_forced_token_rate": 0.2408,
+      "avg_latency_ms": 13315.7,
+      "retry_count": 24,
       "top_faults": {
-        "CONTRACT": 10
+        "CONTRACT": 12
       }
     },
     "mesh_mirror": {
       "samples": 12,
-      "pass_at_1": 0.8333,
-      "pass_after_retry": 0.8333,
+      "pass_at_1": 1.0,
+      "pass_after_retry": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "avg_latency_ms": 4957.0,
-      "retry_count": 4,
-      "top_faults": {
-        "WRONG_VALUE": 2
-      }
+      "avg_latency_ms": 3760.2,
+      "retry_count": 0,
+      "top_faults": {}
     },
     "mesh_extrude_taper": {
       "samples": 12,
       "pass_at_1": 1.0,
       "pass_after_retry": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "avg_latency_ms": 4759.7,
+      "avg_latency_ms": 5045.1,
       "retry_count": 0,
       "top_faults": {}
     },
@@ -40,7 +38,7 @@
       "pass_at_1": 1.0,
       "pass_after_retry": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "avg_latency_ms": 6365.2,
+      "avg_latency_ms": 6630.9,
       "retry_count": 0,
       "top_faults": {}
     },
@@ -49,7 +47,7 @@
       "pass_at_1": 1.0,
       "pass_after_retry": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "avg_latency_ms": 3550.5,
+      "avg_latency_ms": 3604.8,
       "retry_count": 0,
       "top_faults": {}
     },
@@ -58,7 +56,7 @@
       "pass_at_1": 1.0,
       "pass_after_retry": 1.0,
       "gbnf_forced_token_rate": 0.2056,
-      "avg_latency_ms": 6181.3,
+      "avg_latency_ms": 6375.8,
       "retry_count": 0,
       "top_faults": {}
     },
@@ -67,7 +65,7 @@
       "pass_at_1": 1.0,
       "pass_after_retry": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "avg_latency_ms": 4201.6,
+      "avg_latency_ms": 4305.2,
       "retry_count": 0,
       "top_faults": {}
     },
@@ -75,8 +73,8 @@
       "samples": 12,
       "pass_at_1": 1.0,
       "pass_after_retry": 1.0,
-      "gbnf_forced_token_rate": 0.479,
-      "avg_latency_ms": 14090.1,
+      "gbnf_forced_token_rate": 0.4952,
+      "avg_latency_ms": 15056.5,
       "retry_count": 0,
       "top_faults": {}
     },
@@ -85,7 +83,7 @@
       "pass_at_1": 1.0,
       "pass_after_retry": 1.0,
       "gbnf_forced_token_rate": 0.2109,
-      "avg_latency_ms": 3887.5,
+      "avg_latency_ms": 4008.9,
       "retry_count": 0,
       "top_faults": {}
     }
@@ -95,27 +93,27 @@
       "mesh_bevel_chamfer": {
         "samples": 4,
         "pass_rate": 1.0,
-        "avg_latency_ms": 27.2
+        "avg_latency_ms": 42.8
       },
       "mesh_extrude_taper": {
         "samples": 4,
         "pass_rate": 1.0,
-        "avg_latency_ms": 27.2
+        "avg_latency_ms": 35.0
       },
       "mesh_mirror": {
         "samples": 1,
         "pass_rate": 1.0,
-        "avg_latency_ms": 31.0
+        "avg_latency_ms": 63.0
       },
       "mesh_auto_uv": {
         "samples": 1,
         "pass_rate": 1.0,
-        "avg_latency_ms": 16.0
+        "avg_latency_ms": 47.0
       },
       "anim_procedural_cycle": {
         "samples": 4,
         "pass_rate": 1.0,
-        "avg_latency_ms": 19.8
+        "avg_latency_ms": 31.5
       },
       "anim_controller_graph": {
         "samples": 1,
@@ -125,7 +123,7 @@
       "paint_pbr": {
         "samples": 1,
         "pass_rate": 1.0,
-        "avg_latency_ms": 375.0
+        "avg_latency_ms": 391.0
       }
     }
   },
