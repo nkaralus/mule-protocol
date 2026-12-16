@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "updated_at": "2026-12-15T06:56:36.950611+00:00",
+  "updated_at": "2026-12-16T00:47:16.945475+00:00",
   "routing": {
     "env_probe": {
       "quadrant": "Q1",
@@ -40,9 +40,9 @@
       "mode": "hybrid",
       "rung": 1,
       "weight_multiplier": 1.0,
-      "pass_at_1": 0.8108,
+      "pass_at_1": 0.8158,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 37
+      "calls": 38
     },
     "mcp_tool_contracts:forge2-op-compile_geo": {
       "quadrant": "Q3",
