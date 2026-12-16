@@ -41,14 +41,15 @@ def record_branch_event(
     gbnf_forced_token_rate: float = 0.0,
     session_id: str = "",
     db_path: Path = RAG2_DB_PATH,
+    forced_rate_source: str = "",
 ) -> None:
     conn = ensure_rag2_db(db_path)
     try:
         conn.execute(
             """INSERT INTO branch_telemetry
                (timestamp, session_id, tool_branch, ai_family, model_tier, rung,
-                pass_at_1, retry_count, latency_ms, error_code, gbnf_forced_token_rate)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                pass_at_1, retry_count, latency_ms, error_code, gbnf_forced_token_rate, forced_rate_source)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 datetime.now(timezone.utc).isoformat(),
                 session_id,
@@ -61,6 +62,7 @@ def record_branch_event(
                 float(latency_ms),
                 str(error_code or ""),
                 float(gbnf_forced_token_rate or 0.0),
+                str(forced_rate_source or ""),
             ),
         )
         conn.commit()

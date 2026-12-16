@@ -92,11 +92,18 @@ def compile_branch_policy(
     conn = ensure_rag2_db(db_path)
     agg: Dict[str, Dict[str, float]] = {}
     try:
-        for branch, avg_p1, avg_rate, cnt in conn.execute(
-            """SELECT tool_branch, AVG(pass_at_1), AVG(gbnf_forced_token_rate), COUNT(*)
+        # The forced-token gate only counts rates measured under a real grammar sampler (llama.cpp GBNF). Rows tagged
+        # forced_rate_source='hf_estimate' (HF/Unsloth conformance heuristic) are reported but never cage a branch.
+        for branch, avg_p1, avg_rate, est_rate, n_real, cnt in conn.execute(
+            """SELECT tool_branch, AVG(pass_at_1),
+                      AVG(CASE WHEN COALESCE(forced_rate_source,'') != 'hf_estimate' THEN gbnf_forced_token_rate END),
+                      AVG(CASE WHEN COALESCE(forced_rate_source,'') = 'hf_estimate' THEN gbnf_forced_token_rate END),
+                      SUM(CASE WHEN COALESCE(forced_rate_source,'') != 'hf_estimate' THEN 1 ELSE 0 END), COUNT(*)
                FROM branch_telemetry WHERE COALESCE(model_tier, '') != 'frontier_reference' GROUP BY tool_branch"""
         ).fetchall():
-            agg[branch] = {"p1": float(avg_p1 or 0.0), "rate": float(avg_rate or 0.0), "n": int(cnt)}
+            agg[branch] = {"p1": float(avg_p1 or 0.0), "rate": float(avg_rate or 0.0), "n": int(cnt),
+                           "est": None if est_rate is None else float(est_rate),
+                           "basis": "llama_cpp_gbnf" if int(n_real or 0) else "hf_estimate_ignored"}
 
         for stage, avg_p1, avg_rate, cnt in conn.execute(
             """SELECT stage, AVG(pass_at_1), AVG(gbnf_forced_token_rate), COUNT(*)
@@ -128,6 +135,8 @@ def compile_branch_policy(
             "pass_at_1": p1,
             "gbnf_forced_token_rate": rate,
             "calls": int(stats["n"]),
+            "forced_rate_basis": stats.get("basis", "llama_cpp_gbnf"),
+            **({"gbnf_forced_token_rate_hf_estimate": round(stats["est"], 4)} if stats.get("est") is not None else {}),
         }
         if pol["mode"] == "local_caged":
             caged_branches.append(branch)

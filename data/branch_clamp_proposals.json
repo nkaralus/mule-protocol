@@ -16,7 +16,7 @@
       },
       "evidence": {
         "pass_at_1": 0.3529,
-        "gbnf_forced_token_rate": 0.1371,
+        "gbnf_forced_token_rate": 0.0,
         "sample_count": 17
       }
     }

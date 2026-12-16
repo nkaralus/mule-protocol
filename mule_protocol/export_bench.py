@@ -90,6 +90,41 @@ def cf_source_model(rec: Dict[str, Any]) -> str:
         return ""
 
 
+_PATCHABLE = ("COPLANAR_Z_FIGHT", "VIEWPORT_BOUNDS_CLIP", "AABB_INTERSECTION", "DETACHED_HIERARCHY",
+              "UV_BLEED_OVERLAP", "PIVOT_SOCKET_DETACH", "MIRROR_INFLATE_TRAP")
+_WRONG_CODE_ORDER = ("COPLANAR_Z_FIGHT", "VIEWPORT_BOUNDS_CLIP", "AABB_INTERSECTION", "DETACHED_HIERARCHY")
+
+
+def remediate_counterfactual(rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Rewrite a counterfactual row so chosen / rejected are one-line remediation patches (what eval_adapter scores),
+    not full .geo.json files. Codes without a reference patch return None (the row is dropped, not mis-taught)."""
+    from mule_protocol.eval_adapter import spatial_remediation
+
+    code = str(rec.get("error_code") or "")
+    if code not in _PATCHABLE:
+        return None
+    target = cf_source_model(rec)
+    if not target:  # no ticket locus to patch (never true for mutator output): leave the row as it is
+        return rec
+    chosen = spatial_remediation(code, target)
+    # rejected = the patch for a different fault on the same rig (valid JSON, wrong operation for this ticket)
+    others = [c for c in _WRONG_CODE_ORDER if c != code]
+    wrong = others[int(_stable(str(rec.get("id")))[:4], 16) % len(others)]
+    return dict(rec, chosen=chosen, rejected=spatial_remediation(wrong, target), patch_format=True)
+
+
+def synthetic_l1_dpo(held_ids: set) -> List[Dict[str, Any]]:
+    """Schema-derived L1_SYNTAX / H_PARAM pairs for training (ids and ops disjoint from the holdout's synthetic rows)."""
+    from mule_protocol.eval_adapter import _synthetic_l1_rows
+
+    out = []
+    for r in _synthetic_l1_rows(999, set(held_ids)):
+        ch = json.loads(r["chosen"])
+        bad = dict(ch, code="GI_2", rule="retry the same call unchanged")
+        out.append({**r, "rejected": json.dumps(bad, ensure_ascii=False)})
+    return out
+
+
 def _stable(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
@@ -343,6 +378,7 @@ def export_all(
     preserve_counterfactuals: bool = True,
     reset_pool: bool = False,
     holdout_path: Optional[Path] = None,
+    synthetic_l1: bool = False,
 ) -> Dict[str, Any]:
     """Export curriculum-weighted SFT and two-tier DPO datasets.
 
@@ -482,6 +518,7 @@ def export_all(
 
     # Counterfactual pool for the Round 2 mix: read BEFORE the gates file is rewritten below.
     existing_cf: List[Dict[str, Any]] = []
+    cf_dropped_no_patch = 0
     seen_cf: set = set()
     if (keep_cf or round2_mix) and dpo_gate_path.is_file():
         for ln in dpo_gate_path.read_text(encoding="utf-8").splitlines():
@@ -496,7 +533,11 @@ def export_all(
                     if isinstance(rec.get("shop_ticket"), dict):  # old rows carried the slot-block prompt: re-render
                         rec["prompt"] = remediation_messages(ticket_for_row({"shop_ticket": rec["shop_ticket"]}),
                                                              fold_system=True)[0]["content"]
-                    existing_cf.append(rec)
+                    fixed = remediate_counterfactual(rec)  # chosen/rejected -> remediation patch JSON, never a raw geo file
+                    if fixed is None:
+                        cf_dropped_no_patch += 1
+                        continue
+                    existing_cf.append(fixed)
     cf_pool: List[Dict[str, Any]] = []
     for rec in existing_cf if round2_mix else []:
         scode = map_spatial_fault_code(str(rec.get("error_code") or ""))
@@ -521,6 +562,9 @@ def export_all(
     vision = build_vision_records(vision_src)
     vision_records = vision["records"]
 
+    n_real_l1 = len(syntax_records)
+    for r in (synthetic_l1_dpo(held_ids) if synthetic_l1 else []):
+        _add_dpo(r["id"], r["tool_name"], "H_PARAM", "", r["rejected"], r["chosen"], "synthetic", "synthetic", "synthetic", "synthetic_l1")
     real_gate_count = len(gate_records)
     mix_real = syntax_records + gate_records  # real pairs only, before preserved counterfactual rows are appended
     if keep_cf:
@@ -585,6 +629,8 @@ def export_all(
         "vision_clean_count": vision["clean_count"],
         "vision_zoom_unavailable": vision["zoom_unavailable"],
         "holdout_ids_excluded": len(held_ids),
+        "counterfactuals_dropped_no_patch": cf_dropped_no_patch,
+        "dpo_syntax_real_l1": n_real_l1,
     }
 
 
@@ -602,6 +648,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--rebuild-holdout64", action="store_true",
                         help="Rebuild data/eval_holdout.jsonl as 64 stratified rows (see eval_adapter.rebuild_holdout64) and exit.")
     parser.add_argument("--holdout", default="", help="eval_holdout.jsonl whose ids are excluded from every training set.")
+    parser.add_argument("--synthetic-l1", action=argparse.BooleanOptionalAction, default=True,
+                        help="Add schema-derived L1_SYNTAX / H_PARAM pairs to the syntax DPO file (default on; the real L1 rows sit in the holdout).")
     parser.add_argument("--reset-pool", action="store_true",
                         help="Wipe the counterfactual pool: overrides --preserve-counterfactuals.")
     args = parser.parse_args(argv)
@@ -615,6 +663,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         db_path=Path(args.db) if args.db else RAG2_DB_PATH,
         out_dir=Path(args.out_dir) if args.out_dir else None,
         include_thought=args.include_thought,
+        synthetic_l1=args.synthetic_l1,
         routing_path=Path(args.routing) if args.routing else None,
         round2_mix=args.round2_mix,
         real_share=args.real_share,

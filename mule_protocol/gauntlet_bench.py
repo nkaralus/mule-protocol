@@ -305,7 +305,7 @@ def run_gauntlet(
             record_branch_event(tool_branch=f"studio_build.{t['op']}", ai_family="local_qwen", model_tier=LOCAL_TIER, rung=1,
                                 pass_at_1=1.0 if first_ok else 0.0, retry_count=retries, latency_ms=total_lat,
                                 error_code="" if first_ok else fault.split(":")[0], gbnf_forced_token_rate=rate,
-                                session_id=session, db_path=db_path)
+                                session_id=session, db_path=db_path, forced_rate_source="hf_estimate")
     card: Dict[str, Any] = {}
     for op, b in per.items():
         n = b["tasks"]

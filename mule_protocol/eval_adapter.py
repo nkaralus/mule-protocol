@@ -1004,6 +1004,8 @@ def _synthetic_l1_rows(n: int, taken_ids: set) -> List[Dict[str, Any]]:
 
 def _example_for(prop: Dict[str, Any]) -> Any:
     t = prop.get("type") if isinstance(prop, dict) else None
+    if isinstance(t, list):  # union type: first non-null member
+        t = next((x for x in t if x != "null"), None)
     if isinstance(prop, dict) and prop.get("enum"):
         return prop["enum"][0]
     return {"string": "x", "integer": 1, "number": 1.0, "boolean": True, "array": [], "object": {}}.get(t, "x")

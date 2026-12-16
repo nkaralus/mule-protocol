@@ -186,3 +186,39 @@ def test_branch_policy_never_writes_into_forge2_unless_asked(tmp_path: Path, mon
     assert not (tmp_path / "bedrock-forge-2" / "data" / "branch_routing.json").exists()
     branch_policy.compile_branch_policy(db_path=db, sync_forge2=True)
     assert (tmp_path / "bedrock-forge-2" / "data" / "branch_routing.json").is_file()
+
+
+def test_hf_estimated_forced_rate_never_cages_a_branch(tmp_path: Path) -> None:
+    db = tmp_path / "r.sqlite"
+    for _ in range(12):   # perfect pass@1, high *estimated* forced rate -> must lock, with the estimate kept for reference
+        branch_report.record_branch_event(tool_branch="studio_build.a", model_tier="q1_adapter", pass_at_1=1.0,
+                                          gbnf_forced_token_rate=0.48, forced_rate_source="hf_estimate", db_path=db)
+        branch_report.record_branch_event(tool_branch="studio_build.b", model_tier="q1_adapter", pass_at_1=1.0,
+                                          gbnf_forced_token_rate=0.48, forced_rate_source="llama_cpp_gbnf", db_path=db)
+    r = branch_policy.compile_branch_policy(db_path=db, out_paths=[tmp_path / "o.json"], proposals_path=tmp_path / "p.json")["routing"]
+    assert r["studio_build.a"]["mode"] == "local_locked" and r["studio_build.a"]["forced_rate_basis"] == "hf_estimate_ignored"
+    assert r["studio_build.a"]["gbnf_forced_token_rate_hf_estimate"] == 0.48
+    assert r["studio_build.b"]["mode"] == "local_caged" and r["studio_build.b"]["forced_rate_basis"] == "llama_cpp_gbnf"
+
+
+def test_counterfactual_rows_become_remediation_patches() -> None:
+    from mule_protocol import export_bench as EB
+
+    rec = {"id": "mut-x", "error_code": "COPLANAR_Z_FIGHT", "chosen": '{"format_version":"1.12.0"}', "rejected": "{}",
+           "shop_ticket": {"locus": {"target_file": "g.geo.json"}}}
+    fixed = EB.remediate_counterfactual(rec)
+    ch, rj = json.loads(fixed["chosen"]), json.loads(fixed["rejected"])
+    assert ch["op"] == "translate" and ch["code"] == "COPLANAR_Z_FIGHT" and ch["target"] == "g.geo.json"
+    assert rj["code"] != ch["code"] and "format_version" not in fixed["chosen"]
+    assert EB.remediate_counterfactual(dict(rec, error_code="PBR_MISSING_COLOR")) is None
+
+
+def test_synthetic_l1_dpo_excludes_holdout_ids() -> None:
+    from mule_protocol import export_bench as EB
+
+    rows = EB.synthetic_l1_dpo(set())
+    if not rows:
+        pytest.skip("needs the forge-2 op schemas")
+    held = {rows[0]["id"]}
+    again = EB.synthetic_l1_dpo(held)
+    assert rows[0]["id"] not in {r["id"] for r in again} and all(json.loads(r["chosen"])["code"] == "H_PARAM" for r in again)

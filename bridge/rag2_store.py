@@ -224,6 +224,8 @@ def ensure_rag2_db(db_path: Path = RAG2_DB_PATH) -> sqlite3.Connection:
     })
     _ensure_columns(conn, "branch_telemetry", {
         "gbnf_forced_token_rate": "REAL NOT NULL DEFAULT 0.0",
+        # '' / 'llama_cpp_gbnf' = rate measured under a real grammar sampler; 'hf_estimate' = HF conformance estimate
+        "forced_rate_source": "TEXT NOT NULL DEFAULT ''",
     })
     conn.commit()
     return conn
