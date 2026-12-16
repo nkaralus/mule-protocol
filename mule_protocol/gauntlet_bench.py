@@ -165,7 +165,11 @@ def contract_prompt(op: str) -> str:
             lim = f" [{v.get('minimum', '')}..{v.get('maximum', '')}]"
         return f"{t}{lim}" if t else "any"
     req = set(c.get("required") or [])
-    lines = [f"- {k}{' (required)' if k in req else ''}: {brief(v)}{SHAPE_HINTS.get(k, '')}" for k, v in props.items()]
+    group = EXCLUSIVE_GROUPS.get(op, ())
+    lines = [f"- {k}{' (required)' if k in req else ''}{' (oneOf)' if k in group else ''}: {brief(v)}{SHAPE_HINTS.get(k, '')}"
+             for k, v in props.items()]
+    if group:
+        lines.append("- oneOf: exactly one of " + " | ".join(f"`{k}`" for k in group) + " must be present, never both")
     note = CONTRACT_NOTES.get(op)
     return f"Contract for op \"{op}\":\n" + "\n".join(lines) + (f"\nNote: {note}" if note else "")
 
@@ -198,11 +202,31 @@ def task_grammar(task: Dict[str, Any]) -> Dict[str, Any]:
         else:
             free.append(k)
     spec = {"title": f"studio_build:{task['op']}", "slots": slots}
+    schema = _with_exclusive_groups(task["op"], to_json_schema(spec), props)
     try:
-        return {"json_schema": to_json_schema(spec), "gbnf": to_gbnf(spec), "keys": list(task["expected"]), "free_slots": free}
+        return {"json_schema": schema, "gbnf": to_gbnf(spec), "keys": list(task["expected"]), "free_slots": free}
     except Exception as exc:  # a slot the GBNF subset cannot express: schema-only
-        return {"json_schema": to_json_schema(spec), "gbnf": "", "keys": list(task["expected"]), "free_slots": free,
+        return {"json_schema": schema, "gbnf": "", "keys": list(task["expected"]), "free_slots": free,
                 "gbnf_error": str(exc)[:120]}
+
+
+def _with_exclusive_groups(op: str, schema: Dict[str, Any], props: Dict[str, Any]) -> Dict[str, Any]:
+    """Express an engine XOR as `oneOf` ({required:[a]} | {required:[b]}): both-present and neither-present fail it.
+
+    The group members stop being unconditionally required and every member is declared, so the schema allows either
+    spelling but never both. The GBNF stays the single-key skeleton of the expected answer (a grammar that is sampled
+    can therefore never emit both).
+    """
+    group = EXCLUSIVE_GROUPS.get(op)
+    if not group:
+        return schema
+    out = {**schema, "properties": dict(schema["properties"])}
+    for k in group:
+        if k not in out["properties"] and isinstance(props.get(k), dict):
+            out["properties"][k] = {x: v for x, v in props[k].items() if x != "description"}
+    out["required"] = [k for k in schema["required"] if k not in group]
+    out["oneOf"] = [{"required": [k]} for k in group if k in out["properties"]]
+    return out
 
 
 # ---------------------------------------------------------------- scoring
@@ -228,9 +252,12 @@ def _equal(got: Any, want: Any) -> bool:
 # Argument aliases the forge-2 engine treats as the same input (studio._compile_geo_archetype reads name|rig, archetype|template).
 ARG_ALIASES: Dict[str, Dict[str, str]] = {"compile_geo_archetype": {"rig": "name", "template": "archetype"}}
 # Prompt notes for contract rules a bare property list hides (appended by contract_prompt).
+# Argument groups the engine accepts exactly one member of (JSON-schema `oneOf`): giving two is an H_PARAM refusal.
+EXCLUSIVE_GROUPS: Dict[str, Tuple[str, ...]] = {"mesh_mirror": ("bones", "side")}
 CONTRACT_NOTES: Dict[str, str] = {
     "compile_geo_archetype": "Give `name` (not rig) and `archetype` (not template); `name`, `archetype`, `scale` and `kind` are the only keys needed.",
-    "mesh_mirror": "Give exactly one of `bones` (explicit list) or `side`, never both; `model` is always required.",
+    "mesh_mirror": "Give exactly one of `bones` (explicit list) or `side`, never both; `model` is always required. "
+                   "When the request names the bones, emit `bones` and leave `side` out entirely.",
 }
 
 
@@ -656,10 +683,10 @@ def run_vision_leg(predict: Callable[[Dict[str, Any]], Dict[str, Any]], rows: Li
 def run_llama_stage(branches: Tuple[str, ...], per_branch: int, *, db_path: Path = RAG2_DB_PATH, text_gguf: str = DEFAULT_TEXT_GGUF,
                     vision_gguf: str = DEFAULT_VISION_GGUF, mmproj: str = DEFAULT_MMPROJ, text_port: int = 8080, vision_port: int = 8081,
                     tol_mb: int = DEFAULT_VRAM_TOLERANCE_MB, max_new_tokens: int = 320, log: bool = True,
-                    vision_grammar: bool = False) -> Dict[str, Any]:
+                    vision_grammar: bool = True) -> Dict[str, Any]:
     """Text branches on the :8080 Qwen GGUF first; that server is terminated and VRAM asserted back to its pre-start level
     BEFORE the :8081 Gemma + mmproj leg starts (render_rig_views); that leg is torn down and asserted the same way."""
-    from mule_protocol.verify_gguf import _vision_gguf_predict
+    from mule_protocol.verify_gguf import _DEFAULT_GRAMMAR, _vision_gguf_predict
 
     text_b = tuple(b for b in branches if b in TEXT_OPS)
     want_vision = VISION_BRANCH in branches
@@ -682,12 +709,8 @@ def run_llama_stage(branches: Tuple[str, ...], per_branch: int, *, db_path: Path
     if want_vision:
         rows = select_vision_rows(per_branch)
         with heavy_leg("vision:8081", vision_gguf, vision_port, mmproj=mmproj, ctx=8192) as (base, leg):
-            gram = None
-            if vision_grammar:  # closed code enum; makes OUT_OF_ENUM impossible, so leave it off when diagnosing
-                from mule_protocol.constrain import vision_response_gbnf
-                from mule_protocol.eval_adapter import VISION_ENUM_CODES
-                gram = vision_response_gbnf(VISION_ENUM_CODES)
-            card[VISION_BRANCH] = run_vision_leg(_vision_gguf_predict(base, grammar=gram) if gram else _vision_gguf_predict(base), rows, db_path=db_path, log=log, session=session,
+            # closed code enum (on by default; makes OUT_OF_ENUM impossible, so switch it off with --no-vision-grammar when diagnosing)
+            card[VISION_BRANCH] = run_vision_leg(_vision_gguf_predict(base, grammar=None if not vision_grammar else _DEFAULT_GRAMMAR), rows, db_path=db_path, log=log, session=session,
                                                  vram_sampler=gpu_used_mb, vram_baseline_mb=leg["vram_baseline_mb"])
             leg["branches"] = [VISION_BRANCH]
         legs.append(leg)
@@ -715,8 +738,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--vram-tolerance-mb", type=int, default=DEFAULT_VRAM_TOLERANCE_MB,
                     help="max VRAM above the pre-start level allowed after a server is terminated")
     ap.add_argument("--max-new-tokens", type=int, default=320)
-    ap.add_argument("--vision-grammar", action="store_true",
-                    help="constrain render_rig_views to the closed defect-code enum (default off: unconstrained, so OUT_OF_ENUM is logged)")
+    ap.add_argument("--vision-grammar", action=argparse.BooleanOptionalAction, default=True,
+                    help="constrain render_rig_views to the closed defect-code enum (default on; --no-vision-grammar leaves it free so OUT_OF_ENUM is logged)")
     ap.add_argument("--live", action="store_true", help="accepted for symmetry with the runbook: the run is always against the real adapter")
     ap.add_argument("--dump-tasks", action="store_true", help="print the tasks and exit (no model)")
     ap.add_argument("--out", default="data/gauntlet_report.json")

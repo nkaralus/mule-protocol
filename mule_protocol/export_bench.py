@@ -51,6 +51,7 @@ MIX_COLUMNS = ("id", "prompt", "chosen", "rejected", "layer", "tool_name", "erro
 
 
 VISION_ZOOM_SHARE = 0.5  # defect rows: half full 2x2 SoM sheets, half 320x320 locus zoom crops
+VISION_BALANCED_DEFECTS = ("AABB_INTERSECTION", "COPLANAR_Z_FIGHT", "VIEWPORT_BOUNDS_CLIP", "DETACHED_HIERARCHY")
 VISION_CLEAN_SHARE = 0.15  # CLEAN negatives as a share of ALL vision rows
 
 
@@ -131,13 +132,17 @@ def _stable(key: str) -> str:
 
 def build_vision_records(
     gate_rows: List[Dict[str, Any]], *, seed: int = 20261214, zoom_share: float = VISION_ZOOM_SHARE,
-    clean_share: float = VISION_CLEAN_SHARE,
+    clean_share: float = VISION_CLEAN_SHARE, balance: bool = True,
 ) -> Dict[str, Any]:
     """pure_steel_vision_sft.jsonl rows: 50% full 2x2 sheets / 50% 320x320 zoom crops, ~15% CLEAN negatives.
 
     Defect rows come from counterfactual records that carry a real target bone + [SoM #ID -> Bone Name] legend and
     both images. Each defect record is used once, as a sheet or as a zoom. CLEAN rows (APPROVE / CLEAN / bone "none")
     are drawn from the clean sheets, split the same 50/50 between sheets and zoom crops of single bones.
+    With `balance` (default) and all four defect classes in VISION_BALANCED_DEFECTS present, the set is class-balanced: each
+    of the 5 outcomes (those 4 + CLEAN) gets exactly k rows (20% each, k = the rarest defect class's record count), each
+    class split evenly between sheets and zoom crops; defect codes outside the 5 are left out. With a class missing it
+    falls back to the legacy shares (`balanced` is False in the result).
     The result is shuffled with a fixed seed because the trainer and eval hold out the file's last 15%.
     """
     from mule_protocol.eval_adapter import build_blind_vision_prompt, vision_prompt_text
@@ -154,6 +159,15 @@ def build_vision_records(
     if n_zoom:  # exact split: trim the larger side
         sheets = sheets[:n_zoom]
     chosen_rows = [(r, "zoom") for r in usable if r["id"] in zoom_ids] + [(r, "sheet") for r in sheets]
+    by_code = {c: [r for r in usable if r.get("error_code") == c] for c in VISION_BALANCED_DEFECTS}
+    balanced = bool(balance) and all(by_code.values())
+    balanced_k = 0
+    if balanced:
+        balanced_k = min(len(v) for v in by_code.values())
+        chosen_rows = []
+        for code in VISION_BALANCED_DEFECTS:  # `usable` is stable-sorted: the same k records per class on every run
+            for i, r in enumerate(by_code[code][:balanced_k]):
+                chosen_rows.append((r, "zoom" if (i % 2 == 0 and r.get("mutated_zoom_image")) else "sheet"))
 
     out: List[Dict[str, Any]] = []
 
@@ -177,6 +191,8 @@ def build_vision_records(
 
     n_defect = len(out)
     n_clean = max(1, int(round(n_defect * clean_share / (1.0 - clean_share)))) if n_defect else 0  # always >= 1 negative
+    if balanced:
+        n_clean = balanced_k  # CLEAN is the 5th class: as many rows as each defect class
     clean_models: Dict[str, Dict[str, Any]] = {}
     for r in usable:  # one golden model per clean sheet
         if r["clean_som_image"] not in clean_models:
@@ -217,6 +233,9 @@ def build_vision_records(
         "zoom_defects": sum(1 for r in out if not r["clean"] and r["view"] == "zoom"),
         "clean_distinct_images": len({r["image"] for r in out if r["clean"]}),
         "zoom_unavailable": bool(usable) and not zoomable,
+        "balanced": balanced,
+        "class_counts": {c: sum(1 for r in out if r["error_code"] == c) for c in VISION_BALANCED_DEFECTS}
+                        | {"CLEAN": n_clean_out},
     }
 
 
@@ -379,6 +398,7 @@ def export_all(
     reset_pool: bool = False,
     holdout_path: Optional[Path] = None,
     synthetic_l1: bool = False,
+    vision_balance: bool = True,
 ) -> Dict[str, Any]:
     """Export curriculum-weighted SFT and two-tier DPO datasets.
 
@@ -564,7 +584,7 @@ def export_all(
                 if key not in seen_v:
                     seen_v.add(key)
                     vision_src.append(rec)
-    vision = build_vision_records(vision_src)
+    vision = build_vision_records(vision_src, balance=vision_balance)
     vision_records = vision["records"]
 
     n_real_l1 = len(syntax_records)
@@ -633,6 +653,8 @@ def export_all(
         "vision_zoom_defects": vision["zoom_defects"],
         "vision_clean_count": vision["clean_count"],
         "vision_zoom_unavailable": vision["zoom_unavailable"],
+        "vision_balanced": vision["balanced"],
+        "vision_class_counts": vision["class_counts"],
         "holdout_ids_excluded": len(held_ids),
         "counterfactuals_dropped_no_patch": cf_dropped_no_patch,
         "dpo_real_skipped_non_patch": len(dpo_skipped_non_patch),
@@ -653,6 +675,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="Keep counterfactual_mutator rows already in pure_steel_dpo_gates.jsonl (default on).")
     parser.add_argument("--rebuild-holdout64", action="store_true",
                         help="Rebuild data/eval_holdout.jsonl as 64 stratified rows (see eval_adapter.rebuild_holdout64) and exit.")
+    parser.add_argument("--vision-balance", action=argparse.BooleanOptionalAction, default=True,
+                        help="vision SFT: exactly 20%% rows per CLEAN/AABB/COPLANAR/VIEWPORT/DETACHED (default on; --no-vision-balance = legacy 15%% CLEAN mix)")
     parser.add_argument("--holdout", default="", help="eval_holdout.jsonl whose ids are excluded from every training set.")
     parser.add_argument("--synthetic-l1", action=argparse.BooleanOptionalAction, default=True,
                         help="Add schema-derived L1_SYNTAX / H_PARAM pairs to the syntax DPO file (default on; the real L1 rows sit in the holdout).")
@@ -676,6 +700,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         preserve_counterfactuals=args.preserve_counterfactuals,
         reset_pool=args.reset_pool,
         holdout_path=Path(args.holdout) if args.holdout else None,
+        vision_balance=args.vision_balance,
     )
     print(json.dumps(res, indent=2))
     return 0

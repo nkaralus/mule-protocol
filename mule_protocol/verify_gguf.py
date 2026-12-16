@@ -155,7 +155,21 @@ def verify_text(gguf: str, adapter: str, *, db: Optional[Path] = None, port: int
     return res
 
 
-def _vision_gguf_predict(base: str, max_tokens: int = 200, grammar: Optional[str] = None) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+_DEFAULT_GRAMMAR = object()
+
+
+def canonical_vision_grammar() -> str:
+    """GBNF closing `code` over eval_adapter.VISION_ENUM_CODES (constrain.vision_response_gbnf)."""
+    from mule_protocol.constrain import vision_response_gbnf
+    return vision_response_gbnf(E.VISION_ENUM_CODES)
+
+
+def _vision_gguf_predict(base: str, max_tokens: int = 200, grammar: Any = _DEFAULT_GRAMMAR) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+    """Every vision call is grammar-constrained to the canonical defect_code enum unless `grammar` is given: pass a GBNF
+    string to override it, or None / "" to switch it off (diagnosing OUT_OF_ENUM)."""
+    if grammar is _DEFAULT_GRAMMAR:
+        grammar = canonical_vision_grammar()
+
     def pred(row: Dict[str, Any]) -> Dict[str, Any]:
         spec = row.get("neutral_spec") or E._neutral_spec_from_row(row)
         blind = E.build_blind_vision_prompt(str(row["image"]), spec, row.get("legend"), row.get("view") or "sheet")
@@ -164,7 +178,7 @@ def _vision_gguf_predict(base: str, max_tokens: int = 200, grammar: Optional[str
                                             {"type": "text", "text": E.vision_prompt_text(blind)}]}]
         body = {"messages": msg, "temperature": 0, "top_k": 1, "max_tokens": max_tokens,
                 "chat_template_kwargs": {"enable_thinking": False}}  # HF path prompts without thinking
-        if grammar:  # opt-in closed code enum (constrain.vision_response_gbnf); off for the unconstrained Stage 2A leg
+        if grammar:  # closed code enum (constrain.vision_response_gbnf); on by default
             body["grammar"] = grammar
         raw = _post(base + "/v1/chat/completions", body)
         return E.parse_vision_response(raw["choices"][0]["message"]["content"])[0]

@@ -212,7 +212,7 @@ def test_text_leg_is_torn_down_before_the_vision_leg_starts(monkeypatch, tmp_pat
     monkeypatch.setattr(G, "_LlamaGenerator", _Gen)
     monkeypatch.setattr(G, "select_vision_rows", lambda n, path=None: [{"messages": [{"content": json.dumps({"code": "AABB_INTERSECTION"})}]}])
     from mule_protocol import verify_gguf
-    monkeypatch.setattr(verify_gguf, "_vision_gguf_predict", lambda base: (lambda row: {"code": "AABB_INTERSECTION"}))
+    monkeypatch.setattr(verify_gguf, "_vision_gguf_predict", lambda base, **kw: (lambda row: {"code": "AABB_INTERSECTION"}))
     res = G.run_llama_stage(("mesh_mirror", "render_rig_views"), 4, db_path=tmp_path / "r.sqlite", log=False)
     assert order == [("start", "text:8080"), ("teardown", "text:8080"), ("start", "vision:8081"), ("teardown", "vision:8081")]
     assert res["ok"] and set(res["per_branch"]) == {"mesh_mirror", "render_rig_views"}

@@ -81,14 +81,41 @@ def load_caged_keys(routing_path: Optional[Path] = None) -> set:
     return {str(b) for b in (doc.get("caged_branches") or [])}
 
 
+DEFAULT_WINDOW = 20
+
+
+def normalize_since_ts(since_ts: Optional[str]) -> str:
+    """'' (no cutoff) or an ISO-8601 UTC string comparable with the telemetry `timestamp` column (naive input = UTC)."""
+    if not since_ts:
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(since_ts).strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"--since-ts must be an ISO-8601 timestamp, got {since_ts!r}") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
+
+
 def compile_branch_policy(
     *,
     db_path: Path = RAG2_DB_PATH,
     out_paths: Optional[List[Path]] = None,
     sync_forge2: bool = False,
     proposals_path: Optional[Path] = None,
+    window: int = DEFAULT_WINDOW,
+    since_ts: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Read branch_telemetry & gauntlet_telemetry and compile data/branch_routing.json across Q1..Q4."""
+    """Read branch_telemetry & gauntlet_telemetry and compile data/branch_routing.json across Q1..Q4.
+
+    Only a rolling window counts: the newest `window` rows per branch (per stage for gauntlet rows; 0 = every row) among
+    rows stamped at or after `since_ts` (ISO-8601, e.g. the time a contract version was bumped), so rows measured under a
+    since-fixed contract (pre-fix 0.0s) stop blocking promotion.
+    """
+    window = int(window)
+    if window < 0:
+        raise ValueError("window must be >= 0 (0 = all rows)")
+    since = normalize_since_ts(since_ts)
     conn = ensure_rag2_db(db_path)
     agg: Dict[str, Dict[str, float]] = {}
     try:
@@ -101,7 +128,11 @@ def compile_branch_policy(
                       AVG(CASE WHEN COALESCE(forced_rate_source,'') = 'hf_estimate' THEN gbnf_forced_token_rate END),
                       SUM(CASE WHEN COALESCE(forced_rate_source,'') NOT IN ('hf_estimate','not_applicable') THEN 1 ELSE 0 END),
                       SUM(CASE WHEN COALESCE(forced_rate_source,'') = 'not_applicable' THEN 1 ELSE 0 END), COUNT(*)
-               FROM branch_telemetry WHERE COALESCE(model_tier, '') != 'frontier_reference' GROUP BY tool_branch"""
+               FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY tool_branch ORDER BY timestamp DESC, id DESC) AS rn
+                     FROM branch_telemetry
+                     WHERE COALESCE(model_tier, '') != 'frontier_reference' AND timestamp >= ?)
+               WHERE (? = 0 OR rn <= ?) GROUP BY tool_branch""",
+            (since, window, window),
         ).fetchall():
             basis = ("llama_cpp_gbnf" if int(n_real or 0) else
                      "not_applicable" if int(n_na or 0) == int(cnt) else "hf_estimate_ignored")
@@ -110,7 +141,10 @@ def compile_branch_policy(
 
         for stage, avg_p1, avg_rate, cnt in conn.execute(
             """SELECT stage, AVG(pass_at_1), AVG(gbnf_forced_token_rate), COUNT(*)
-               FROM gauntlet_telemetry GROUP BY stage"""
+               FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY stage ORDER BY timestamp DESC, id DESC) AS rn
+                     FROM gauntlet_telemetry WHERE timestamp >= ?)
+               WHERE (? = 0 OR rn <= ?) GROUP BY stage""",
+            (since, window, window),
         ).fetchall():
             if stage in agg:
                 n0 = agg[stage]["n"]
@@ -149,6 +183,8 @@ def compile_branch_policy(
     doc = {
         "ok": True,
         "updated_at": datetime.now(timezone.utc).isoformat(),
+        "window": window,
+        "since_ts": since or None,
         "routing": routing,
         "caged_branches": caged_branches,
         "alerts": alerts,
@@ -182,8 +218,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--out", default="")
     parser.add_argument("--compile", action="store_true", help="accepted for symmetry with the docs; compiling is the default action")
     parser.add_argument("--sync-forge2", action="store_true", help="also write bedrock-forge-2/data/branch_routing.json (off by default)")
+    parser.add_argument("--window", type=int, default=DEFAULT_WINDOW,
+                        help="rolling window: newest N telemetry rows per branch (default 20; 0 = all rows)")
+    parser.add_argument("--since-ts", default="", help="ISO-8601 cutoff (e.g. a contract version bump): older rows are ignored")
     args = parser.parse_args(argv)
     res = compile_branch_policy(
+        window=args.window,
+        since_ts=args.since_ts or None,
         sync_forge2=args.sync_forge2,
         db_path=Path(args.db) if args.db else RAG2_DB_PATH,
         out_paths=[Path(args.out)] if args.out else None,

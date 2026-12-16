@@ -41,3 +41,17 @@ def test_vision_gbnf_closes_the_code_enum():
     g = vision_response_gbnf(E.VISION_ENUM_CODES, ["shaft", "tip"])
     assert g.startswith("root ::=") and '"\\"EYE_RELIEF_VIOLATION\\""' in g and '"\\"none\\""' in g
     assert "BANANA" not in g
+
+
+def test_vision_predict_is_grammar_constrained_by_default(monkeypatch):
+    from mule_protocol import verify_gguf as V
+    sent = []
+    monkeypatch.setattr(V, "_post", lambda url, body: sent.append(body) or {"choices": [{"message": {"content": '{"code": "CLEAN"}'}}]})
+    monkeypatch.setattr(V.E, "build_blind_vision_prompt", lambda *a, **k: {"image": __file__})
+    monkeypatch.setattr(V.E, "vision_prompt_text", lambda b: "q")
+    row = {"image": __file__, "neutral_spec": {}}
+    V._vision_gguf_predict("http://x")(row)
+    V._vision_gguf_predict("http://x", grammar=None)(row)
+    V._vision_gguf_predict("http://x", grammar="root ::= \"x\"")(row)
+    assert sent[0]["grammar"] == V.canonical_vision_grammar() and all(c in sent[0]["grammar"] for c in E.VISION_ENUM_CODES)
+    assert "grammar" not in sent[1] and sent[2]["grammar"] == 'root ::= "x"'

@@ -142,7 +142,7 @@ def test_vision_dataset_is_50_50_sheet_zoom_with_15pct_clean(tmp_path: Path) -> 
     out = tmp_path / "out"
     out.mkdir()
     (out / "pure_steel_dpo_gates.jsonl").write_text("\n".join(json.dumps(p) for p in pairs) + "\n", encoding="utf-8")
-    res = export_bench.export_all(ensure_and_path(tmp_path), out, routing_path=tmp_path / "none.json")
+    res = export_bench.export_all(ensure_and_path(tmp_path), out, routing_path=tmp_path / "none.json", vision_balance=False)
     rows = _rows(Path(res["vision_sft_path"]))
     defects = [r for r in rows if not r["clean"]]
     clean = [r for r in rows if r["clean"]]
@@ -176,6 +176,26 @@ def ensure_and_path(tmp_path: Path) -> Path:
 def test_vision_falls_back_to_sheets_when_no_zoom_crops(tmp_path: Path) -> None:
     pairs = mutate_spatial.generate_mutations_for_geo(_golden_entity_geo(), target_file="demo.geo.json", render_som=True,
                                                       som_dir=tmp_path / "som", crop_to_locus=False)
-    res = export_bench.build_vision_records(pairs)
+    res = export_bench.build_vision_records(pairs, balance=False)
     assert res["zoom_unavailable"] is True and res["zoom_defects"] == 0 and res["sheet_defects"] == len([p for p in pairs if p.get("target_bone")]) > 0
     assert res["clean_count"] >= 1
+
+
+def test_vision_records_are_class_balanced_to_20_percent_each() -> None:
+    codes = export_bench.VISION_BALANCED_DEFECTS
+    counts = {"AABB_INTERSECTION": 7, "COPLANAR_Z_FIGHT": 12, "VIEWPORT_BOUNDS_CLIP": 20, "DETACHED_HIERARCHY": 6, "UV_BLEED_OVERLAP": 4}
+    gate = []
+    for code, n in counts.items():
+        for i in range(n):
+            gate.append({"id": f"{code}-{i}", "error_code": code, "target_bone": "arm", "som_legend": [{"id": 1, "bone": "arm"}],
+                         "mutated_som_image": f"m_{code}_{i}.png", "mutated_zoom_image": f"z_{code}_{i}.png",
+                         "clean_som_image": f"c_{i % 3}.png", "chosen": "{}"})
+    res = export_bench.build_vision_records(gate)
+    assert res["balanced"] is True
+    assert res["class_counts"] == {**{c: 6 for c in codes}, "CLEAN": 6}   # rarest class has 6 records
+    assert not any(r["error_code"] == "UV_BLEED_OVERLAP" for r in res["records"])
+    for c in codes:
+        views = [r["view"] for r in res["records"] if r["error_code"] == c]
+        assert views.count("sheet") == views.count("zoom") == 3
+    legacy = export_bench.build_vision_records(gate, balance=False)
+    assert legacy["balanced"] is False

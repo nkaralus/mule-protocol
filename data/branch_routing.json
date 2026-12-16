@@ -1,6 +1,8 @@
 {
   "ok": true,
-  "updated_at": "2026-12-16T23:22:05.233200+00:00",
+  "updated_at": "2026-12-16T23:46:54.489094+00:00",
+  "window": 12,
+  "since_ts": null,
   "routing": {
     "env_probe": {
       "quadrant": "Q1",
@@ -39,15 +41,13 @@
       "forced_rate_basis": "llama_cpp_gbnf"
     },
     "issue_hunter": {
-      "quadrant": "MID",
-      "mode": "probation",
+      "quadrant": "Q1",
+      "mode": "local_locked",
       "rung": 1,
       "weight_multiplier": 1.0,
-      "min_samples": 10,
-      "sample_count": 38,
-      "pass_at_1": 0.8158,
+      "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 38,
+      "calls": 12,
       "forced_rate_basis": "llama_cpp_gbnf"
     },
     "mcp_tool_contracts:forge2-op-compile_geo": {
@@ -188,10 +188,10 @@
       "boost_counterfactual": true,
       "temper_proposal": true,
       "min_samples": 10,
-      "sample_count": 28,
-      "pass_at_1": 0.3571,
+      "sample_count": 13,
+      "pass_at_1": 0.3077,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 28,
+      "calls": 13,
       "forced_rate_basis": "llama_cpp_gbnf"
     },
     "render_views": {
@@ -213,9 +213,9 @@
       "weight_multiplier": 1.0,
       "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 24,
+      "calls": 12,
       "forced_rate_basis": "hf_estimate_ignored",
-      "gbnf_forced_token_rate_hf_estimate": 0.4863
+      "gbnf_forced_token_rate_hf_estimate": 0.4951
     },
     "studio_build.anim_keyframe_track": {
       "quadrant": "Q1",
@@ -224,7 +224,7 @@
       "weight_multiplier": 1.0,
       "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 24,
+      "calls": 12,
       "forced_rate_basis": "hf_estimate_ignored",
       "gbnf_forced_token_rate_hf_estimate": 0.2057
     },
@@ -235,7 +235,7 @@
       "weight_multiplier": 1.0,
       "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 24,
+      "calls": 12,
       "forced_rate_basis": "hf_estimate_ignored",
       "gbnf_forced_token_rate_hf_estimate": 0.0
     },
@@ -247,24 +247,20 @@
       "boost_counterfactual": true,
       "temper_proposal": true,
       "min_samples": 10,
-      "sample_count": 29,
-      "pass_at_1": 0.2069,
+      "sample_count": 13,
+      "pass_at_1": 0.0769,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 29,
+      "calls": 13,
       "forced_rate_basis": "llama_cpp_gbnf"
     },
     "studio_build.compile_geo_archetype": {
-      "quadrant": "Q3",
-      "mode": "frontier_escalate",
-      "rung": 2,
-      "weight_multiplier": 1.25,
-      "boost_counterfactual": true,
-      "temper_proposal": true,
-      "min_samples": 10,
-      "sample_count": 24,
-      "pass_at_1": 0.5,
-      "gbnf_forced_token_rate": 0.0202,
-      "calls": 24,
+      "quadrant": "Q1",
+      "mode": "local_locked",
+      "rung": 1,
+      "weight_multiplier": 1.0,
+      "pass_at_1": 1.0,
+      "gbnf_forced_token_rate": 0.0,
+      "calls": 12,
       "forced_rate_basis": "llama_cpp_gbnf"
     },
     "studio_build.compile_geo_part": {
@@ -274,7 +270,7 @@
       "weight_multiplier": 1.0,
       "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 24,
+      "calls": 12,
       "forced_rate_basis": "llama_cpp_gbnf"
     },
     "studio_build.generate_concept": {
@@ -296,7 +292,7 @@
       "weight_multiplier": 1.0,
       "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 24,
+      "calls": 12,
       "forced_rate_basis": "hf_estimate_ignored",
       "gbnf_forced_token_rate_hf_estimate": 0.0
     },
@@ -307,7 +303,7 @@
       "weight_multiplier": 1.0,
       "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 24,
+      "calls": 12,
       "forced_rate_basis": "hf_estimate_ignored",
       "gbnf_forced_token_rate_hf_estimate": 0.0
     },
@@ -318,7 +314,7 @@
       "weight_multiplier": 1.0,
       "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 24,
+      "calls": 12,
       "forced_rate_basis": "hf_estimate_ignored",
       "gbnf_forced_token_rate_hf_estimate": 0.0
     },
@@ -328,21 +324,20 @@
       "rung": 1,
       "weight_multiplier": 1.0,
       "min_samples": 10,
-      "sample_count": 48,
-      "pass_at_1": 0.6667,
-      "gbnf_forced_token_rate": 0.0022,
-      "calls": 48,
-      "forced_rate_basis": "llama_cpp_gbnf",
-      "gbnf_forced_token_rate_hf_estimate": 0.0
+      "sample_count": 12,
+      "pass_at_1": 0.8333,
+      "gbnf_forced_token_rate": 0.0043,
+      "calls": 12,
+      "forced_rate_basis": "llama_cpp_gbnf"
     },
     "studio_build.paint_pbr": {
       "quadrant": "Q1",
       "mode": "local_locked",
       "rung": 1,
       "weight_multiplier": 1.0,
-      "pass_at_1": 0.9286,
+      "pass_at_1": 0.9231,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 28,
+      "calls": 13,
       "forced_rate_basis": "llama_cpp_gbnf"
     },
     "studio_build.refine_detail_passes": {
@@ -395,9 +390,11 @@
   "caged_branches": [],
   "alerts": [],
   "local_locked": [
+    "issue_hunter",
     "studio_build.anim_controller_graph",
     "studio_build.anim_keyframe_track",
     "studio_build.anim_procedural_cycle",
+    "studio_build.compile_geo_archetype",
     "studio_build.compile_geo_part",
     "studio_build.mesh_auto_uv",
     "studio_build.mesh_bevel_chamfer",
@@ -406,8 +403,7 @@
   ],
   "frontier_escalate": [
     "render_rig_views",
-    "studio_build.compile_geo",
-    "studio_build.compile_geo_archetype"
+    "studio_build.compile_geo"
   ],
   "clamp_proposals_path": "C:\\Users\\Nkara\\mule-protocol\\data\\branch_clamp_proposals.json"
 }
