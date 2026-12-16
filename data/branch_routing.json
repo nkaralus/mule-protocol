@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "updated_at": "2026-12-16T22:50:06.945306+00:00",
+  "updated_at": "2026-12-16T23:22:05.233200+00:00",
   "routing": {
     "env_probe": {
       "quadrant": "Q1",
@@ -188,10 +188,10 @@
       "boost_counterfactual": true,
       "temper_proposal": true,
       "min_samples": 10,
-      "sample_count": 16,
-      "pass_at_1": 0.4375,
+      "sample_count": 28,
+      "pass_at_1": 0.3571,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 16,
+      "calls": 28,
       "forced_rate_basis": "llama_cpp_gbnf"
     },
     "render_views": {
@@ -261,10 +261,10 @@
       "boost_counterfactual": true,
       "temper_proposal": true,
       "min_samples": 10,
-      "sample_count": 12,
-      "pass_at_1": 0.0,
-      "gbnf_forced_token_rate": 0.0404,
-      "calls": 12,
+      "sample_count": 24,
+      "pass_at_1": 0.5,
+      "gbnf_forced_token_rate": 0.0202,
+      "calls": 24,
       "forced_rate_basis": "llama_cpp_gbnf"
     },
     "studio_build.compile_geo_part": {
@@ -274,7 +274,7 @@
       "weight_multiplier": 1.0,
       "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
-      "calls": 12,
+      "calls": 24,
       "forced_rate_basis": "llama_cpp_gbnf"
     },
     "studio_build.generate_concept": {
@@ -323,17 +323,15 @@
       "gbnf_forced_token_rate_hf_estimate": 0.0
     },
     "studio_build.mesh_mirror": {
-      "quadrant": "Q3",
-      "mode": "frontier_escalate",
-      "rung": 2,
-      "weight_multiplier": 1.25,
-      "boost_counterfactual": true,
-      "temper_proposal": true,
+      "quadrant": "MID",
+      "mode": "probation",
+      "rung": 1,
+      "weight_multiplier": 1.0,
       "min_samples": 10,
-      "sample_count": 36,
-      "pass_at_1": 0.6111,
-      "gbnf_forced_token_rate": 0.0,
-      "calls": 36,
+      "sample_count": 48,
+      "pass_at_1": 0.6667,
+      "gbnf_forced_token_rate": 0.0022,
+      "calls": 48,
       "forced_rate_basis": "llama_cpp_gbnf",
       "gbnf_forced_token_rate_hf_estimate": 0.0
     },
@@ -409,8 +407,7 @@
   "frontier_escalate": [
     "render_rig_views",
     "studio_build.compile_geo",
-    "studio_build.compile_geo_archetype",
-    "studio_build.mesh_mirror"
+    "studio_build.compile_geo_archetype"
   ],
   "clamp_proposals_path": "C:\\Users\\Nkara\\mule-protocol\\data\\branch_clamp_proposals.json"
 }

@@ -15,9 +15,9 @@
         }
       },
       "evidence": {
-        "pass_at_1": 0.4375,
+        "pass_at_1": 0.3571,
         "gbnf_forced_token_rate": 0.0,
-        "sample_count": 16
+        "sample_count": 28
       }
     },
     {
@@ -55,33 +55,9 @@
         }
       },
       "evidence": {
-        "pass_at_1": 0.0,
-        "gbnf_forced_token_rate": 0.0404,
-        "sample_count": 12
-      }
-    },
-    {
-      "tool_branch": "studio_build.mesh_mirror",
-      "error_code": "FRONTIER_ESCALATE_MESH_PLANE_SEPARATION",
-      "rule_text": "Mesh ops keep coplanar plane separation >= 0.002 px and every box inside the UV canvas.",
-      "fix_formula": "min_plane_separation_px >= 0.002; uv_overflow_px == 0",
-      "validator_slot_rules": {},
-      "compile_clamps_default": {
-        "ranges": {
-          "min_plane_separation_px": [
-            0.002,
-            64.0
-          ],
-          "uv_overflow_px": [
-            0.0,
-            0.0
-          ]
-        }
-      },
-      "evidence": {
-        "pass_at_1": 0.6111,
-        "gbnf_forced_token_rate": 0.0,
-        "sample_count": 36
+        "pass_at_1": 0.5,
+        "gbnf_forced_token_rate": 0.0202,
+        "sample_count": 24
       }
     }
   ]

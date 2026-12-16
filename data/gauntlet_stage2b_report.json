@@ -1,0 +1,229 @@
+{
+  "ok": true,
+  "session": "gauntlet-20261216T232004",
+  "backend": "llama.cpp",
+  "stage": "2A",
+  "text_model": "qwen-forge-v1-prev-Q4_K_M.gguf",
+  "vision_model": "gemma4-inspector-v1-Q8_0.gguf",
+  "tasks": 48,
+  "per_branch": {
+    "compile_geo_archetype": {
+      "samples": 12,
+      "pass_at_1": 1.0,
+      "pass_after_retry": 1.0,
+      "gbnf_forced_token_rate": 0.0,
+      "forced_rate_source": "llama_cpp_gbnf",
+      "avg_latency_ms": 839.5,
+      "retry_count": 0,
+      "top_faults": {},
+      "misses": [],
+      "vram_delta_mb": 9780
+    },
+    "compile_geo_part": {
+      "samples": 12,
+      "pass_at_1": 1.0,
+      "pass_after_retry": 1.0,
+      "gbnf_forced_token_rate": 0.0,
+      "forced_rate_source": "llama_cpp_gbnf",
+      "avg_latency_ms": 1158.1,
+      "retry_count": 0,
+      "top_faults": {},
+      "misses": [],
+      "vram_delta_mb": 9801
+    },
+    "mesh_mirror": {
+      "samples": 12,
+      "pass_at_1": 0.8333,
+      "pass_after_retry": 1.0,
+      "gbnf_forced_token_rate": 0.0046,
+      "forced_rate_source": "llama_cpp_gbnf",
+      "avg_latency_ms": 875.8,
+      "retry_count": 2,
+      "top_faults": {
+        "CONTRACT": 2
+      },
+      "misses": [
+        {
+          "id": "mesh_mirror-08",
+          "fault": "CONTRACT:mesh_mirror needs exactly one of bones | side",
+          "recovered": true,
+          "first_text": "{\"op\": \"mesh_mirror\", \"model\": \"turret\", \"bones\": [\"antenna_left\", \"blade_left\"], \"side\": \"left\", \"about\": 2.8}"
+        },
+        {
+          "id": "mesh_mirror-10",
+          "fault": "CONTRACT:mesh_mirror needs exactly one of bones | side",
+          "recovered": true,
+          "first_text": "{\"op\": \"mesh_mirror\", \"model\": \"scarab\", \"bones\": [\"mast_left\"], \"side\": \"left\", \"about\": -2.5}"
+        }
+      ],
+      "vram_delta_mb": 9993
+    },
+    "render_rig_views": {
+      "samples": 12,
+      "pass_at_1": 0.25,
+      "pass_after_retry": 0.25,
+      "json_parse_rate": 1.0,
+      "entity_or_bone_accuracy": 0.4167,
+      "gbnf_forced_token_rate": 0.0,
+      "forced_rate_source": "not_applicable",
+      "avg_latency_ms": 359.7,
+      "retry_count": 0,
+      "top_faults": {
+        "WRONG_CODE": 8,
+        "OUT_OF_ENUM": 1
+      },
+      "misses": [
+        {
+          "id": "vis-clean-sheet-1-3d89d6e7",
+          "view": "sheet",
+          "fault": "WRONG_CODE",
+          "expected_code": "CLEAN",
+          "predicted_code": "COPLANAR_Z_FIGHT"
+        },
+        {
+          "id": "vis-rej-zoom-mut-tkt-ae6ab3eeff5d0006",
+          "view": "zoom",
+          "fault": "WRONG_CODE",
+          "expected_code": "VIEWPORT_BOUNDS_CLIP",
+          "predicted_code": "COPLANAR_Z_FIGHT"
+        },
+        {
+          "id": "vis-rej-zoom-mut-tkt-8cc29998020e14b5",
+          "view": "zoom",
+          "fault": "WRONG_CODE",
+          "expected_code": "VIEWPORT_BOUNDS_CLIP",
+          "predicted_code": "COPLANAR_Z_FIGHT"
+        },
+        {
+          "id": "vis-rej-sheet-mut-tkt-5e443307a52df731",
+          "view": "sheet",
+          "fault": "WRONG_CODE",
+          "expected_code": "AABB_INTERSECTION",
+          "predicted_code": "COPLANAR_Z_FIGHT"
+        },
+        {
+          "id": "vis-rej-zoom-mut-tkt-3bfabea196caeb2e",
+          "view": "zoom",
+          "fault": "WRONG_CODE",
+          "expected_code": "VIEWPORT_BOUNDS_CLIP",
+          "predicted_code": "COPLANAR_Z_FIGHT"
+        },
+        {
+          "id": "vis-rej-zoom-mut-tkt-614724c9f51ac58a",
+          "view": "zoom",
+          "fault": "WRONG_CODE",
+          "expected_code": "DETACHED_HIERARCHY",
+          "predicted_code": "COPLANAR_Z_FIGHT"
+        },
+        {
+          "id": "vis-rej-zoom-mut-tkt-77d63b5b985d2d6d",
+          "view": "zoom",
+          "fault": "OUT_OF_ENUM",
+          "expected_code": "COPLANAR_Z_FIGHT",
+          "predicted_code": "INTERSECTION_PIVOT"
+        },
+        {
+          "id": "vis-clean-sheet-32-7b6364cd",
+          "view": "sheet",
+          "fault": "WRONG_CODE",
+          "expected_code": "CLEAN",
+          "predicted_code": "DETACHED_HIERARCHY"
+        },
+        {
+          "id": "vis-rej-zoom-mut-tkt-57b34911e9104b41",
+          "view": "zoom",
+          "fault": "WRONG_CODE",
+          "expected_code": "VIEWPORT_BOUNDS_CLIP",
+          "predicted_code": "COPLANAR_Z_FIGHT"
+        }
+      ],
+      "vram_delta_mb": 4675
+    }
+  },
+  "legs": [
+    {
+      "leg": "text:8080",
+      "port": 8080,
+      "gguf": "models/gguf/qwen-forge-v1-prev/qwen-forge-v1-prev-Q4_K_M.gguf",
+      "mmproj": null,
+      "vram_baseline_mb": 1441,
+      "pid": 648,
+      "vram_loaded_mb": 10651,
+      "branches": [
+        "compile_geo_archetype",
+        "compile_geo_part",
+        "mesh_mirror"
+      ],
+      "pid_exited": true,
+      "vram_after_teardown_mb": 1442,
+      "vram_delta_after_teardown_mb": 1,
+      "ok": true
+    },
+    {
+      "leg": "vision:8081",
+      "port": 8081,
+      "gguf": "models/gguf/gemma4-inspector-v1/gemma4-inspector-v1-Q8_0.gguf",
+      "mmproj": "models/gguf/gemma4-inspector-v1/mmproj-gemma4-inspector-v1-f16.gguf",
+      "vram_baseline_mb": 1408,
+      "pid": 21060,
+      "vram_loaded_mb": 5004,
+      "branches": [
+        "render_rig_views"
+      ],
+      "pid_exited": true,
+      "vram_after_teardown_mb": 1405,
+      "vram_delta_after_teardown_mb": -3,
+      "ok": true
+    }
+  ],
+  "frontier_reference": {
+    "antigravity": {
+      "mesh_bevel_chamfer": {
+        "samples": 4,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 23.5
+      },
+      "mesh_extrude_taper": {
+        "samples": 5,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 31.2
+      },
+      "mesh_mirror": {
+        "samples": 2,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 31.5
+      },
+      "mesh_auto_uv": {
+        "samples": 2,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 31.0
+      },
+      "anim_procedural_cycle": {
+        "samples": 6,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 31.2
+      },
+      "anim_controller_graph": {
+        "samples": 2,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 31.0
+      },
+      "paint_pbr": {
+        "samples": 2,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 242.5
+      },
+      "compile_geo_archetype": {
+        "samples": 1,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 47.0
+      },
+      "compile_geo_part": {
+        "samples": 3,
+        "pass_rate": 1.0,
+        "avg_latency_ms": 26.0
+      }
+    }
+  },
+  "decoding": "greedy; Pass@1 on the unconstrained completion; forced-token rate = grammar interventions of a real llama.cpp GBNF run (text branches); render_rig_views has no grammar (not_applicable)"
+}
