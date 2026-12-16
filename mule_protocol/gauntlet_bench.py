@@ -91,8 +91,10 @@ def _task(op: str, i: int) -> Tuple[str, Dict[str, Any]]:
     if op == "mesh_mirror":
         bones = [f"{_BONES[(i + k) % len(_BONES)]}_left" for k in range(n(1, 3))]
         about = f(-4, 4)
-        return (f"On model '{name}', mirror the bones {bones} from the left side to the right across the X plane at x={about}.",
-                {"model": name, "bones": bones, "side": "left", "about": about})
+        # bedrock-forge-2 mesh_mirror accepts exactly one of `bones` (explicit list) or `side` (every bone on that side); giving
+        # both is an H_PARAM refusal, so the task expects `bones` only (it used to demand both: unsatisfiable, 12/12 WRONG_VALUE).
+        return (f"On model '{name}', mirror exactly these bones across the X plane at x={about}: {bones}. Name the bones explicitly.",
+                {"model": name, "bones": bones, "about": about})
     if op == "mesh_extrude_taper":
         ln, ss, seg = f(4, 30), n(3, 8), n(2, 6)
         axis = r.choice(["+x", "-x", "+y", "-y", "+z", "-z"])
@@ -164,7 +166,8 @@ def contract_prompt(op: str) -> str:
         return f"{t}{lim}" if t else "any"
     req = set(c.get("required") or [])
     lines = [f"- {k}{' (required)' if k in req else ''}: {brief(v)}{SHAPE_HINTS.get(k, '')}" for k, v in props.items()]
-    return f"Contract for op \"{op}\":\n" + "\n".join(lines)
+    note = CONTRACT_NOTES.get(op)
+    return f"Contract for op \"{op}\":\n" + "\n".join(lines) + (f"\nNote: {note}" if note else "")
 
 
 def task_grammar(task: Dict[str, Any]) -> Dict[str, Any]:
@@ -222,6 +225,31 @@ def _equal(got: Any, want: Any) -> bool:
     return got == want
 
 
+# Argument aliases the forge-2 engine treats as the same input (studio._compile_geo_archetype reads name|rig, archetype|template).
+ARG_ALIASES: Dict[str, Dict[str, str]] = {"compile_geo_archetype": {"rig": "name", "template": "archetype"}}
+# Prompt notes for contract rules a bare property list hides (appended by contract_prompt).
+CONTRACT_NOTES: Dict[str, str] = {
+    "compile_geo_archetype": "Give `name` (not rig) and `archetype` (not template); `name`, `archetype`, `scale` and `kind` are the only keys needed.",
+    "mesh_mirror": "Give exactly one of `bones` (explicit list) or `side`, never both; `model` is always required.",
+}
+
+
+def _engine_rules(op: str, args: Dict[str, Any]) -> str:
+    """Engine refusals the JSON schema cannot express ('' when satisfied)."""
+    if op == "mesh_mirror" and (("bones" in args) == ("side" in args)):
+        return "mesh_mirror needs exactly one of bones | side"
+    return ""
+
+
+def fold_aliases(op: str, obj: Dict[str, Any]) -> Dict[str, Any]:
+    """Rename engine-equivalent argument aliases onto the canonical key when the canonical key is absent."""
+    out = dict(obj)
+    for alias, canon in ARG_ALIASES.get(op, {}).items():
+        if alias in out and canon not in out:
+            out[canon] = out.pop(alias)
+    return out
+
+
 def score_task(task: Dict[str, Any], text: str) -> Tuple[bool, str]:
     """(passed, fault_code). fault_code is '' on a pass: NO_JSON | BAD_OP | CONTRACT | WRONG_VALUE | EXTRA_TEXT."""
     import jsonschema
@@ -236,6 +264,10 @@ def score_task(task: Dict[str, Any], text: str) -> Tuple[bool, str]:
         jsonschema.Draft202012Validator(load_contract(task["op"])).validate(args)
     except jsonschema.ValidationError as e:
         return False, "CONTRACT:" + e.message[:80]
+    rule = _engine_rules(task["op"], args)
+    if rule:
+        return False, "CONTRACT:" + rule
+    obj = fold_aliases(task["op"], obj)
     for k, want in task["expected"].items():
         if not _equal(obj.get(k), want):
             return False, f"WRONG_VALUE:{k}"
@@ -295,6 +327,7 @@ def run_gauntlet(
         gram = task_grammar(t)
         user = f"{contract_prompt(t['op'])}\n\nRequest: {t['request']}\nAnswer with the one-line JSON step only."
         text, pieces, lat = generate(SYSTEM, user)
+        first_text = text
         ok, fault = score_task(t, text)
         probe = getattr(generate, "measure_forced", None)  # real grammar sampler (llama.cpp) when the backend has one
         if probe is not None:
@@ -327,6 +360,7 @@ def run_gauntlet(
         if not first_ok:
             code = first_fault.split(":")[0]
             b["faults"][code] = b["faults"].get(code, 0) + 1
+            b.setdefault("misses", []).append({"id": t["id"], "fault": first_fault, "recovered": bool(ok), "first_text": first_text[:240]})
         if log:
             record_branch_event(tool_branch=f"studio_build.{t['op']}", ai_family="local_qwen", model_tier=LOCAL_TIER, rung=1,
                                 pass_at_1=1.0 if first_ok else 0.0, retry_count=retries, latency_ms=total_lat,
@@ -340,6 +374,7 @@ def run_gauntlet(
                     "gbnf_forced_token_rate": round(b["forced"] / b["tokens"], 4) if b["tokens"] else 0.0,
                     "forced_rate_source": "+".join(sorted(b["forced_src"])),
                     "avg_latency_ms": round(b["latency_ms"] / n, 1), "retry_count": b["retries"], "top_faults": b["faults"],
+                    "misses": b.get("misses", []),
                     "vram_delta_mb": (b["vram_used_max"] - baseline) if (b["vram_used_max"] is not None and baseline is not None) else None}
     refs = frontier_baselines(frontier_roots)
     if log:
@@ -620,7 +655,8 @@ def run_vision_leg(predict: Callable[[Dict[str, Any]], Dict[str, Any]], rows: Li
 
 def run_llama_stage(branches: Tuple[str, ...], per_branch: int, *, db_path: Path = RAG2_DB_PATH, text_gguf: str = DEFAULT_TEXT_GGUF,
                     vision_gguf: str = DEFAULT_VISION_GGUF, mmproj: str = DEFAULT_MMPROJ, text_port: int = 8080, vision_port: int = 8081,
-                    tol_mb: int = DEFAULT_VRAM_TOLERANCE_MB, max_new_tokens: int = 320, log: bool = True) -> Dict[str, Any]:
+                    tol_mb: int = DEFAULT_VRAM_TOLERANCE_MB, max_new_tokens: int = 320, log: bool = True,
+                    vision_grammar: bool = False) -> Dict[str, Any]:
     """Text branches on the :8080 Qwen GGUF first; that server is terminated and VRAM asserted back to its pre-start level
     BEFORE the :8081 Gemma + mmproj leg starts (render_rig_views); that leg is torn down and asserted the same way."""
     from mule_protocol.verify_gguf import _vision_gguf_predict
@@ -646,7 +682,12 @@ def run_llama_stage(branches: Tuple[str, ...], per_branch: int, *, db_path: Path
     if want_vision:
         rows = select_vision_rows(per_branch)
         with heavy_leg("vision:8081", vision_gguf, vision_port, mmproj=mmproj, ctx=8192) as (base, leg):
-            card[VISION_BRANCH] = run_vision_leg(_vision_gguf_predict(base), rows, db_path=db_path, log=log, session=session,
+            gram = None
+            if vision_grammar:  # closed code enum; makes OUT_OF_ENUM impossible, so leave it off when diagnosing
+                from mule_protocol.constrain import vision_response_gbnf
+                from mule_protocol.eval_adapter import VISION_ENUM_CODES
+                gram = vision_response_gbnf(VISION_ENUM_CODES)
+            card[VISION_BRANCH] = run_vision_leg(_vision_gguf_predict(base, grammar=gram) if gram else _vision_gguf_predict(base), rows, db_path=db_path, log=log, session=session,
                                                  vram_sampler=gpu_used_mb, vram_baseline_mb=leg["vram_baseline_mb"])
             leg["branches"] = [VISION_BRANCH]
         legs.append(leg)
@@ -674,6 +715,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--vram-tolerance-mb", type=int, default=DEFAULT_VRAM_TOLERANCE_MB,
                     help="max VRAM above the pre-start level allowed after a server is terminated")
     ap.add_argument("--max-new-tokens", type=int, default=320)
+    ap.add_argument("--vision-grammar", action="store_true",
+                    help="constrain render_rig_views to the closed defect-code enum (default off: unconstrained, so OUT_OF_ENUM is logged)")
     ap.add_argument("--live", action="store_true", help="accepted for symmetry with the runbook: the run is always against the real adapter")
     ap.add_argument("--dump-tasks", action="store_true", help="print the tasks and exit (no model)")
     ap.add_argument("--out", default="data/gauntlet_report.json")
@@ -687,7 +730,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             res = run_llama_stage(branches, args.per_branch, db_path=Path(args.db) if args.db else RAG2_DB_PATH,
                                   text_gguf=args.text_gguf, vision_gguf=args.vision_gguf, mmproj=args.mmproj,
                                   text_port=args.text_port, vision_port=args.vision_port, tol_mb=args.vram_tolerance_mb,
-                                  max_new_tokens=args.max_new_tokens)
+                                  max_new_tokens=args.max_new_tokens, vision_grammar=args.vision_grammar)
         except (RuntimeError, FileNotFoundError, ValueError) as exc:
             print(json.dumps({"ok": False, "error": str(exc)}))
             return 4
