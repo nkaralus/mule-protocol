@@ -141,7 +141,7 @@ def _score_rows(
         total_ok += int(ok)
         by_layer_ok[layer] = by_layer_ok.get(layer, 0) + int(ok)
         by_layer_n[layer] = by_layer_n.get(layer, 0) + 1
-        scode = map_spatial_fault_code(str(row.get("error_code") or ""), str(row.get("gate") or ""))
+        scode = _holdout_spatial_code(row)  # the reference patch's own code first (same bucketing as the holdout builder)
         if scode in UNIFIED_SPATIAL_CODES:
             by_code_ok[scode] = by_code_ok.get(scode, 0) + int(ok)
             by_code_n[scode] = by_code_n.get(scode, 0) + 1
@@ -653,17 +653,45 @@ def _is_viewport_code(v: Any) -> bool:
     return isinstance(v, str) and map_spatial_fault_code(v.strip()) == "VIEWPORT_BOUNDS_CLIP"
 
 
+# Patch ops that realise the SAME geometric fix for one unified spatial fault. Two vocabularies exist: the bus's own
+# ticket.build_remediation (clamp_uv_bounds / snap_to_parent / reparent_bone) and the export_bench training patches
+# (spatial_remediation: clamp_into_bounds / reattach_bone). A valid fix in either vocabulary must grade the same.
+SPATIAL_PATCH_OP_FAMILIES: Dict[str, frozenset] = {
+    "COPLANAR_Z_FIGHT": COPLANAR_PATCH_OPS,
+    "AABB_INTERSECTION": frozenset({"translate"}),
+    "VIEWPORT_BOUNDS_CLIP": frozenset({"clamp_into_bounds", "clamp_uv_bounds"}),
+    "DETACHED_HIERARCHY": frozenset({"reattach_bone", "snap_to_parent", "reparent_bone"}),
+}
+# Engine codes that are not in UNIFIED_SPATIAL_CODES but are the same fault family as one.
+_SPATIAL_CODE_ALIASES = {"HIERARCHY_CYCLE_OR_ORPHAN": "DETACHED_HIERARCHY"}
+
+
+def _spatial_family_code(v: Any) -> str:
+    """Unified spatial code a (raw or unified) fault code folds onto, '' when it is not a spatial fault."""
+    if not isinstance(v, str) or not v.strip():
+        return ""
+    raw = v.strip().upper()
+    if raw in _SPATIAL_CODE_ALIASES:
+        return _SPATIAL_CODE_ALIASES[raw]
+    mapped = map_spatial_fault_code(v.strip())
+    return mapped if mapped in SPATIAL_PATCH_OP_FAMILIES else ""
+
+
 def _semantic_equal(key: str, got: Any, want: Any, obj: Dict[str, Any], ref: Dict[str, Any]) -> bool:
-    """Normalized field compare. Z-fight family only: the engine code (Z_FIGHTING, the ticket's own fault.code) folds onto
-    the unified COPLANAR_Z_FIGHT, SCALE_BOUND_FAIL (the engine bound code) folds onto VIEWPORT_BOUNDS_CLIP, and `translate` / `offset_coplanar_face` (the computed patch) are the same separating move."""
+    """Normalized field compare. Spatial faults fold onto their unified code (Z_FIGHTING -> COPLANAR_Z_FIGHT,
+    SCALE_BOUND_FAIL -> VIEWPORT_BOUNDS_CLIP, HIERARCHY_CYCLE_OR_ORPHAN -> DETACHED_HIERARCHY) and the ops in
+    SPATIAL_PATCH_OP_FAMILIES are interchangeable inside one code (same fix, different patch vocabulary)."""
     if _norm(got) == _norm(want):
         return True
     if key == "code":
-        return ((_is_coplanar_code(got) and _is_coplanar_code(want))
-                or (_is_viewport_code(got) and _is_viewport_code(want)))
+        fam = _spatial_family_code(got)
+        return bool(fam) and fam == _spatial_family_code(want)
     if key == "op":
-        return (_norm(got) in COPLANAR_PATCH_OPS and _norm(want) in COPLANAR_PATCH_OPS
-                and _is_coplanar_code(obj.get("code")) and _is_coplanar_code(ref.get("code")))
+        fam = _spatial_family_code(obj.get("code"))
+        if not fam or fam != _spatial_family_code(ref.get("code")):
+            return False
+        ops = SPATIAL_PATCH_OP_FAMILIES[fam]
+        return _norm(got) in ops and _norm(want) in ops
     return False
 
 
@@ -1180,6 +1208,25 @@ def _registry_promoted(registry_path: Path, adapter_dir: Path) -> Optional[bool]
     return None
 
 
+def _registry_baseline(registry_path: Path, cand_p: Path) -> str:
+    """Promoted registry adapter the candidate descends from (its directory name is a prefix of the candidate's, e.g.
+    `qwen-forge-v1` for `qwen-forge-v1-rejected-20261216`), used when no `<cand>-prev` snapshot exists. base_model otherwise."""
+    try:
+        doc = json.loads(Path(registry_path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return BASE_MODEL_LABEL
+    cname = cand_p.name.lower()
+    for entry in (doc.values() if isinstance(doc, dict) else []):
+        if not (isinstance(entry, dict) and entry.get("promoted") and entry.get("adapter")):
+            continue
+        ad = Path(str(entry["adapter"]).replace("\\", "/"))
+        if ad.name.lower() != cname and cname.startswith(ad.name.lower() + "-"):
+            ad = ad if ad.is_absolute() else REPO_ROOT / ad
+            if (ad / "adapter_model.safetensors").is_file() and ad.resolve() != cand_p.resolve():
+                return str(ad)
+    return BASE_MODEL_LABEL
+
+
 def resolve_prod_adapter(prod: str, cand: str, registry_path: Optional[Path] = None) -> str:
     """Label of the adapter the candidate is compared against.
 
@@ -1197,9 +1244,9 @@ def resolve_prod_adapter(prod: str, cand: str, registry_path: Optional[Path] = N
     if prod == BASE_MODEL_LABEL:
         return BASE_MODEL_LABEL
     prev = cand_p.with_name(cand_p.name + "-prev")
-    if not (prev / "adapter_model.safetensors").is_file():
-        return BASE_MODEL_LABEL
     reg = Path(registry_path) if registry_path else (REPO_ROOT / "data" / "active_models.json")
+    if not (prev / "adapter_model.safetensors").is_file():
+        return _registry_baseline(reg, cand_p)
     if _registry_promoted(reg, cand_p) is False:
         return BASE_MODEL_LABEL
     return str(prev)

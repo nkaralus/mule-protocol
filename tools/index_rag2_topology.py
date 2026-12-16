@@ -358,6 +358,85 @@ def _index_flagship_rules() -> None:
         })
 
 
+THIRD_PARTY_REPOS = {"ai-toolkit"}  # upstream clones kept for reference, not active work
+
+
+def _git(repo: Path, *args: str) -> str:
+    import subprocess
+    try:
+        out = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=20)
+        return out.stdout.strip() if out.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _readme_title(repo: Path) -> str:
+    for name in ("README.md", "readme.md", "README.txt"):
+        p = repo / name
+        if p.is_file():
+            try:
+                for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ln = ln.strip().lstrip("#").strip()
+                    if ln:
+                        return ln[:120]
+            except OSError:
+                pass
+    return ""
+
+
+def index_repo_catalog(home: Path = HOME, db_path: Path = RAG2_DB_PATH) -> dict:
+    """Register every git repo directly under `home` in the repo_catalog domain.
+
+    Missing repos are added; an existing entry is never overwritten (its curated text stays) and only gets its
+    `local_path` filled when it had none. Remote URLs are deliberately not recorded. Idempotent."""
+    from bridge.rag2_store import ensure_rag2_db
+    conn = ensure_rag2_db(db_path)
+    try:
+        existing = {r[0].lower(): r for r in conn.execute(
+            "SELECT id, payload_json, title, when_to_use, do_not_use FROM rag2_entries WHERE domain='repo_catalog'")}
+    finally:
+        conn.close()
+    added, path_filled = [], []
+    for repo in sorted((p for p in Path(home).iterdir() if p.is_dir() and not p.name.startswith(".")), key=lambda p: p.name.lower()):
+        if not (repo / ".git").exists():
+            continue
+        eid = f"repo_catalog:{repo.name}"
+        have = existing.get(eid.lower())
+        if have:
+            try:
+                payload = json.loads(have[1] or "{}")
+            except ValueError:
+                payload = {}
+            if not (payload.get("local_path") or payload.get("path") or payload.get("repo_path")):
+                payload["local_path"] = str(repo)
+                rag2_write({"id": have[0], "domain": "repo_catalog", "title": have[2], "when_to_use": have[3],
+                            "do_not_use": have[4], "payload": payload}, db_path)  # curated text kept, only the path is added
+                path_filled.append(repo.name)
+            continue
+        third_party = repo.name in THIRD_PARTY_REPOS
+        title_hint = _readme_title(repo)
+        rag2_write({
+            "id": eid,
+            "domain": "repo_catalog",
+            "title": f"{repo.name}" + (f" ({title_hint})" if title_hint and title_hint.lower() != repo.name.lower() else ""),
+            "when_to_use": ("Reference only: an upstream third-party clone, not active work." if third_party
+                            else f"When a task names or touches the {repo.name} repository; check its FORGE_RULES.json / README first."),
+            "do_not_use": "Do not copy its files into another repo unasked; read the repo's own rules before editing.",
+            "payload": {
+                "status": "approved",
+                "name": repo.name,
+                "local_path": str(repo),
+                "kind": "third_party_clone" if third_party else "local_repo",
+                "branch": _git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
+                "last_commit_date": _git(repo, "log", "-1", "--format=%cs"),
+                "has_forge_rules": (repo / "FORGE_RULES.json").is_file(),
+                "source": "index_repo_catalog",
+            },
+        }, db_path)
+        added.append(repo.name)
+    return {"added": added, "path_filled": path_filled}
+
+
 def main() -> None:
     _index_pc_paths()
     _index_models_and_vram()
@@ -366,6 +445,7 @@ def main() -> None:
     _index_client_configs()
     _index_forge_sop()
     _index_flagship_rules()
+    print(json.dumps({"repo_catalog": index_repo_catalog()}))
     sync_refinery_to_rag2_fts()
     print(json.dumps(rag2_manifest(), indent=2))
 
