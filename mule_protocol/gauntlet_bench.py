@@ -433,7 +433,7 @@ class _HFGenerator:
 
 
 # ---------------------------------------------------------------- llama.cpp backend (Stage 2A)
-DEFAULT_TEXT_GGUF = "models/gguf/qwen-forge-v1-prev/qwen-forge-v1-prev-Q4_K_M.gguf"
+DEFAULT_TEXT_GGUF = "models/gguf/qwen-forge-v1/qwen-forge-v1-Q4_K_M.gguf"  # the live promoted adapter (active_models.json), not -prev
 DEFAULT_VISION_GGUF = "models/gguf/gemma4-inspector-v1/gemma4-inspector-v1-Q8_0.gguf"
 DEFAULT_MMPROJ = "models/gguf/gemma4-inspector-v1/mmproj-gemma4-inspector-v1-f16.gguf"
 DEFAULT_VRAM_TOLERANCE_MB = 64  # desktop apps move the used-VRAM figure by a few MB; a loaded model is GBs
