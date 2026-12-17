@@ -508,7 +508,7 @@ if src.is_file() and src.stat().st_size > 0:
         & $TrainPy -m mule_protocol.eval_adapter --mode vision --vision-path data/pure_steel_vision_sft.jsonl --adapter data/gemma4-inspector-v1
         $evalB = $LASTEXITCODE
         if ($evalB -eq 0) { $stageBApproved = $true }
-        elseif ($evalB -eq 2) { Write-Warning "Stage B adapter NOT promoted by eval_adapter (tuned < base on defect_code_accuracy); skipping its GGUF export." }
+        elseif ($evalB -eq 2) { Write-Warning "Stage B adapter NOT promoted by eval_adapter (needs +0.05 over base, >= 0.50 accuracy and >= 15 holdout rows); skipping its GGUF export." }
         else { throw "Stage B Vision eval failed ($evalB)" }
         }
 

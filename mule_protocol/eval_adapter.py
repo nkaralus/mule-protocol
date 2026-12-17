@@ -20,6 +20,17 @@ from mule_protocol.ticket_prompt import REMEDIATION_SYSTEM, chatml_with_answer, 
 
 LAYERS = ("L1_SYNTAX", "L2_GATE", "L3_VISUAL", "L4_RUNTIME_FIXTURE")
 MIN_OVERALL_IMPROVEMENT = 0.02   # +2.0%
+
+# Stage B (vision inspector) promotion gate: strict improvement over the adapter-disabled base, an absolute floor and a
+# minimum held-out size. A tie with base (or a tiny holdout) must never record promoted=True.
+VISION_MIN_IMPROVEMENT = 0.05
+VISION_MIN_ACCURACY = 0.50
+VISION_MIN_HOLDOUT = 15
+
+
+def vision_gate(tuned_acc: float, base_acc: float, holdout_count: int) -> bool:
+    return (holdout_count >= VISION_MIN_HOLDOUT and tuned_acc >= VISION_MIN_ACCURACY
+            and round(tuned_acc - base_acc, 6) >= VISION_MIN_IMPROVEMENT)
 MAX_LAYER_REGRESSION = 0.01      # -1.0%
 MAX_CANARY_REGRESSION = 0.015    # -1.5%
 # bootstrap_mode: no prior promoted adapter exists on disk (prod == base_model). The candidate is still compared with the
@@ -1442,7 +1453,7 @@ def run_vision_eval(rows: List[Dict[str, Any]], runner: "VisionAdapterRunner") -
     """Real held-out vision eval: tuned adapter vs the same model with the adapter disabled."""
     tuned = evaluate_vision_inspector(rows, predict_fn=lambda r: runner.predict(r, adapter=True))
     base = evaluate_vision_inspector(rows, predict_fn=lambda r: runner.predict(r, adapter=False))
-    approved = tuned["holdout_count"] > 0 and tuned["defect_code_accuracy"] >= base["defect_code_accuracy"]
+    approved = vision_gate(tuned["defect_code_accuracy"], base["defect_code_accuracy"], tuned["holdout_count"])
     rate = lambda a: round(runner.stats[a]["ok"] / runner.stats[a]["n"], 4) if runner.stats[a]["n"] else 0.0
     tuned["json_parse_rate"] = rate(True)
     return {**tuned, "base_json_parse_rate": rate(False), "raw_samples": runner.samples, "eval_mode": "real", "base_defect_code_accuracy": base["defect_code_accuracy"],
