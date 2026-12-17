@@ -25,3 +25,6 @@ unsloth_compiled_cache/
 # generated: GGUF exports and per-run VRAM snapshots
 models/gguf/
 data/stage*_vram_before.txt
+
+# generated: counterfactual SoM renders from mutate_spatial (regenerable; the already-tracked ones stay tracked)
+data/som/mut-tkt-*_mutated.png

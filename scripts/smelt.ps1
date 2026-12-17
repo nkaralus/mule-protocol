@@ -12,6 +12,8 @@
   When > 0, caps every trainer (Stage A SFT/DPO, optional GRPO, Stage B vision) at that many steps: a pre-flight smoke check. GGUF export is skipped.
 .PARAMETER VisionModel
   Stage B base model (default Gemma 4 E2B 4-bit: fits 12 GB VRAM / 16 GB RAM; E4B needs ~12 GB free host RAM to offload).
+.PARAMETER SkipStageA
+  Skip Stage A (Qwen): no snapshot, SFT/DPO/GRPO training, eval or GGUF export for qwen-forge-v1, so `-TrainQLoRA -SkipStageA -ForceStageB` runs only Stage B (Gemma vision inspector). Also honoured by -EvalOnly. Cannot be combined with -SkipStageB or -Round2.
 .PARAMETER SkipStageB
   Train / eval / export only Stage A (Qwen). Implied automatically while data/active_models.json has gemma_inspector.promoted = true (see -ForceStageB).
 .PARAMETER ForceStageB
@@ -37,6 +39,7 @@ param(
     [int]$MaxSteps = 0,
     [bool]$ExportGguf = $true,
     [string]$VisionModel = "unsloth/gemma-4-E2B-it-unsloth-bnb-4bit",
+    [switch]$SkipStageA,
     [switch]$SkipStageB,
     [switch]$ForceStageB,
     [switch]$ForceExportGguf,
@@ -46,6 +49,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($SkipStageA -and $SkipStageB) { throw "-SkipStageA and -SkipStageB together would skip every stage." }
+if ($SkipStageA -and $Round2) { throw "-SkipStageA and -Round2 are mutually exclusive (Round 2 only reshapes Stage A DPO data)." }
+$stageAApproved = $false; $stageBApproved = $false
 if ($Round2 -and $EvalOnly) { throw "-Round2 and -EvalOnly are mutually exclusive (Round2 trains, EvalOnly never does)." }
 if ($Round2) { $TrainQLoRA = $true }  # Round 2 is a training run
 # Protect a promoted Stage B: skip its train / eval / -prev snapshot / GGUF export unless -ForceStageB.
@@ -135,7 +141,7 @@ try {
         # Zero-retrain recovery: evaluate + export adapters that are already on disk. RAG 2 / llama-server were stopped above.
         Assert-FreeSpace "EvalOnly start"
         $qwenAdapter = "data/qwen-forge-v1"; $gemmaAdapter = "data/gemma4-inspector-v1"
-        foreach ($a in @($qwenAdapter, $(if (-not $SkipStageB) { $gemmaAdapter }))) {
+        foreach ($a in @($(if (-not $SkipStageA) { $qwenAdapter }), $(if (-not $SkipStageB) { $gemmaAdapter }))) {
             if ($a -and -not (Test-Path (Join-Path $RepoRoot "$a\adapter_model.safetensors"))) { throw "EvalOnly: saved adapter missing: $a\adapter_model.safetensors (train first)" }
         }
         $env:PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True"; $env:TOKENIZERS_PARALLELISM = "false"; $env:PYTHONUNBUFFERED = "1"
@@ -147,12 +153,14 @@ try {
             }
         }
         Wait-GpuIdle
+        if ($SkipStageA) { Write-Host "[EvalOnly] Stage A skipped (-SkipStageA)." -ForegroundColor DarkYellow } else {
         Write-Host "[EvalOnly] Stage A eval on $qwenAdapter (holdout + canary)..." -ForegroundColor Cyan
         & $TrainPy -m mule_protocol.eval_adapter --prod current_prod_adapter --cand $qwenAdapter
         $evalA = $LASTEXITCODE
         if ($evalA -notin 0, 2) { throw "eval_adapter crashed for Stage A ($evalA)" }
         $stageAApproved = ($evalA -eq 0)
         Wait-GpuIdle
+        }
         $stageBApproved = $false
         if (-not $SkipStageB) {
             Write-Host "[EvalOnly] Stage B blind 2x2 SoM vision eval on $gemmaAdapter..." -ForegroundColor Cyan
@@ -165,7 +173,7 @@ try {
         if ($ExportGguf) {
             New-Item -ItemType Directory -Force (Join-Path $RepoRoot "models\gguf") | Out-Null
             foreach ($job in @(
-                @{ Ok = ($stageAApproved -or $ForceExportGguf); Key = "qwen"; Kind = "text"; Dir = $qwenAdapter; Out = "models/gguf/qwen-forge-v1"; Quant = "Q4_K_M"; Promoted = $stageAApproved },
+                @{ Ok = ((-not $SkipStageA) -and ($stageAApproved -or $ForceExportGguf)); Key = "qwen"; Kind = "text"; Dir = $qwenAdapter; Out = "models/gguf/qwen-forge-v1"; Quant = "Q4_K_M"; Promoted = $stageAApproved },
                 @{ Ok = ((-not $SkipStageB) -and ($stageBApproved -or $ForceExportGguf)); Key = "gemma_inspector"; Kind = "vision"; Dir = $gemmaAdapter; Out = "models/gguf/gemma4-inspector-v1"; Quant = "Q8_0"; Promoted = $stageBApproved })) {
                 if (-not $job.Ok) { Write-Host "[GGUF] skipping $($job.Out): adapter not promoted (use -ForceExportGguf)." -ForegroundColor DarkYellow; continue }
                 Assert-FreeSpace "before GGUF export $($job.Out)"
@@ -213,8 +221,7 @@ try {
     }
 
     if ($TrainQLoRA) {
-        Assert-FreeSpace "before Stage A"
-        Save-PrevSnapshot "qwen" "data/qwen-forge-v1"
+        if (-not $SkipStageA) { Assert-FreeSpace "before Stage A"; Save-PrevSnapshot "qwen" "data/qwen-forge-v1" }
         if (-not $SkipStageB) { Save-PrevSnapshot "gemma_inspector" "data/gemma4-inspector-v1" }
         # Python training code lives in single-quoted here-strings: no PowerShell interpolation, and NO double
         # quotes inside (PS 5.1 strips them when passing -c). Parameters travel through environment variables.
@@ -251,6 +258,7 @@ def free_gpu():
     gc.collect()
 '@
 
+        if ($SkipStageA) { Write-Host "[Stage A] skipped (-SkipStageA): Qwen snapshot, training, eval and GGUF export are all bypassed." -ForegroundColor DarkYellow } else {
         Show-GpuMemory "before Stage A"
         Write-Host "[Stage A] Launching Qwen 2.5 Coder 4-bit QLoRA (qwen-forge-v1)..." -ForegroundColor Yellow
         $stageACode = @'
@@ -396,6 +404,7 @@ free_gpu()
         if ($evalA -eq 0) { $stageAApproved = $true }
         elseif ($evalA -eq 2) { Write-Warning "Stage A adapter NOT promoted by eval_adapter (exit 2); continuing to Stage B, skipping Stage A GGUF export." }
         else { throw "eval_adapter crashed for Stage A ($evalA)" }
+        }
 
         # Hard reset between stages: Stage B starts in a fresh interpreter with an empty GPU.
         [System.GC]::Collect()
@@ -469,7 +478,7 @@ if src.is_file() and src.stat().st_size > 0:
             $ggufRoot = Join-Path $RepoRoot "models\gguf"
             New-Item -ItemType Directory -Force $ggufRoot | Out-Null
             foreach ($job in @(
-                @{ Ok = ($stageAApproved -or $ForceExportGguf); Kind = "text";   Dir = "data/qwen-forge-v1";       Out = "models/gguf/qwen-forge-v1"; Quant = "Q4_K_M" },
+                @{ Ok = ((-not $SkipStageA) -and ($stageAApproved -or $ForceExportGguf)); Kind = "text";   Dir = "data/qwen-forge-v1";       Out = "models/gguf/qwen-forge-v1"; Quant = "Q4_K_M" },
                 @{ Ok = (($stageBApproved -or $ForceExportGguf) -and -not $SkipStageB); Kind = "vision"; Dir = "data/gemma4-inspector-v1"; Out = "models/gguf/gemma4-inspector-v1"; Quant = "Q8_0" })) {
                 if (-not $job.Ok) { Write-Host "[GGUF] skipping $($job.Out): adapter not promoted." -ForegroundColor DarkYellow; continue }
                 Assert-FreeSpace "before GGUF export $($job.Out)"
