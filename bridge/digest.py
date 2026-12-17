@@ -360,14 +360,22 @@ def fault_forensics(conn: sqlite3.Connection, db_path: Path, limit: int = 6) -> 
     lines = [f"  forensics (store: {db_path}; model / gguf / fault_detail from SQLite, legacy rows fall back to data/gauntlet*report*.json):"]
     have = {r[1] for r in conn.execute("PRAGMA table_info(branch_telemetry)").fetchall()}
     extra = ", ".join(c if c in have else "''" for c in ("model_name", "gguf", "fault_detail"))
-    rows = conn.execute(
-        f"""SELECT tool_branch, ai_family, model_tier, session_id, error_code, timestamp, {extra} FROM (
+    base = (f"""SELECT tool_branch, ai_family, model_tier, session_id, error_code, timestamp, {extra} FROM (
                SELECT *, ROW_NUMBER() OVER (PARTITION BY tool_branch, ai_family, model_tier ORDER BY timestamp DESC, id DESC) AS rn
                FROM branch_telemetry WHERE model_tier != 'frontier_reference' AND tool_branch NOT LIKE 'mcp_tool_contracts:%')
-           WHERE rn = 1 AND pass_at_1 < 1 ORDER BY timestamp DESC LIMIT ?""", (limit,)).fetchall()
-    if not rows:
+           WHERE rn = 1 AND pass_at_1 < 1 AND model_tier {{op}} 'external_lab' ORDER BY timestamp DESC LIMIT ?""")
+    # production (local_qwen / local_gemma) failures come first so legacy external_lab runs can never crowd them out
+    rows = conn.execute(base.format(op="!="), (limit,)).fetchall()
+    lab = conn.execute(base.format(op="="), (2,)).fetchall()
+    lab_n = conn.execute("SELECT COUNT(*) FROM (SELECT 1 FROM branch_telemetry WHERE model_tier = 'external_lab' "
+                         "GROUP BY session_id, tool_branch)").fetchone()[0]
+    if not rows and not lab:
         return lines + ["    no failing newest rows"]
-    for br, fam, tier, session, err, ts, model_name, db_gguf, db_detail in rows:
+    if not rows:
+        lines.append("    no failing production rows")
+
+    def fmt(row) -> str:
+        br, fam, tier, session, err, ts, model_name, db_gguf, db_detail = row
         text_model, vision_model, detail = ("", "", "")
         if not (model_name and db_detail):  # legacy row (written before the columns existed): try the report JSON for this session
             text_model, vision_model, detail = _gauntlet_run_info(db_path.parent, str(session or ""), br.replace("studio_build.", ""))
@@ -375,8 +383,14 @@ def fault_forensics(conn: sqlite3.Connection, db_path: Path, limit: int = 6) -> 
         served = model_name or db_gguf or report_gguf or tier
         gguf_note = f" [{_short(db_gguf, 40)}]" if db_gguf and db_gguf != served else ""
         detail = db_detail or detail
-        lines.append(f"    {br.replace('studio_build.', 'sb.')[:28]} | run_id={_short(session, 36) or '-'} | model={fam}/{_short(served, 40)}{gguf_note} "
-                     f"| {_short(err, 14) or '-'}: {_short(detail, 90) or 'no fault_detail recorded'} | {str(ts)[5:16]}")
+        return (f"    {br.replace('studio_build.', 'sb.')[:28]} | run_id={_short(session, 36) or '-'} | model={fam}/{_short(served, 40)}{gguf_note} "
+                f"| {_short(err, 14) or '-'}: {_short(detail, 90) or 'no fault_detail recorded'} | {str(ts)[5:16]}")
+
+    lines += [fmt(r) for r in rows]
+    if lab_n:
+        lines.append(f"  external_lab (never routed): {lab_n} (branch, run) groups; newest failing:" if lab else
+                     f"  external_lab (never routed): {lab_n} (branch, run) groups, none failing")
+        lines += [fmt(r) for r in lab]
     return lines
 
 

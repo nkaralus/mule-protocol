@@ -334,3 +334,18 @@ def test_repo_log_matching_newest_first_skips_typo_banner_only_and_matches_paths
     assert "repo log bedrock-settlement-runtime <- settle_real.log" in text and "claide" not in text      # typo transcript skipped despite newer mtime
     assert "repo log bedrock-forge-2 <- forge2.log" in text and "forge-2 work" in text
     assert "repo log ghost: no log mentions it" in text and "banner_only" not in text and "lookalike" not in text
+
+
+def test_digest_forensics_lists_production_failures_before_external_lab_rows(env) -> None:
+    import sqlite3
+    conn = sqlite3.connect(env["db_path"])
+    sql = ("INSERT INTO branch_telemetry (timestamp,session_id,tool_branch,ai_family,model_tier,pass_at_1,error_code,model_name) VALUES (?,?,?,?,?,0.0,'CONTRACT',?)")
+    for i in range(8):  # newer legacy lab failures would fill the whole 6-row budget if mixed in
+        conn.execute(sql, (f"2026-12-17T20:{i:02d}:00", f"lab-{i}", f"studio_build.lab_branch_{i}", "local_qwen", "external_lab", "LFM2-lab"))
+    conn.execute(sql, ("2026-12-17T10:00:00", "prod-run", "studio_build.mesh_mirror", "local_qwen", "q1_adapter", "qwen-forge-v1"))
+    conn.commit()
+    conn.close()
+    text = D.telemetry_section(env["db_path"], env["content_log_dir"])
+    prod = text.index("run_id=prod-run")
+    note = text.index("external_lab (never routed): 8 (branch, run) groups")
+    assert prod < note and text.count("run_id=lab-") == 2 and "run_id=lab-7" in text   # newest 2 lab rows only
