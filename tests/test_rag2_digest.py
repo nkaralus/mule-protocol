@@ -1,4 +1,4 @@
-"""GET /digest: plain text, six sections, ANSI stripped, <= 9500 chars; helper script present. CPU only."""
+"""GET /digest[?q=]: plain text, the original six sections plus PENDING_AND_RECENT_RAG2 / PACKS_AND_LOGS, ANSI stripped, capped. CPU only."""
 from __future__ import annotations
 
 import http.client
@@ -13,6 +13,7 @@ from bridge import digest as D
 from bridge.rag2_store import ensure_rag2_db
 
 SECTIONS = ["[REPOS]", "[GPU_AND_RAG]", "[REFINERY]", "[BRANCH_ROUTING]", "[LATEST_TELEMETRY_AND_GAUNTLET]", "[LOG_TAIL_AND_RD]"]
+NEW_SECTIONS = ["[PENDING_AND_RECENT_RAG2]", "[PACKS_AND_LOGS]"]
 ESC = "\x1b"
 
 
@@ -35,7 +36,8 @@ def env(tmp_path: Path):
     rd = tmp_path / "latest_rd.md"
     rd.write_text("# R&D\n" + "x" * 3000 + f"{ESC}[1m", encoding="utf-8")
     return dict(db_path=db, routing_path=routing, forge2_data_path=routing, forge2_config_path=tmp_path / "none.json",
-                content_log_dir=tmp_path / "nolog", rd_path=rd, log_dir=logs, repos={"mule-protocol": D.REPO_ROOT})
+                content_log_dir=tmp_path / "nolog", rd_path=rd, log_dir=logs, repos={"mule-protocol": D.REPO_ROOT},
+                mojang_roots_override=[])
 
 
 def test_digest_has_six_sections_strips_ansi_and_tails_log(env) -> None:
@@ -69,7 +71,7 @@ def test_get_digest_over_http(env, monkeypatch) -> None:
         r = conn.getresponse()
         body = r.read().decode("utf-8")
         assert r.status == 200 and r.getheader("Content-Type") == "text/plain; charset=utf-8"
-        assert all(s in body for s in SECTIONS) and ESC not in body and len(body) <= 9500
+        assert all(s in body for s in SECTIONS) and ESC not in body and len(body) <= D.DIGEST_MAX_CHARS
     finally:
         srv.shutdown()
         srv.server_close()
@@ -117,3 +119,144 @@ def test_telemetry_reports_latest_run_per_branch_and_model(env) -> None:
     assert "render_rig_views | antigravity | frontier" in text          # the frontier run stays a separate row
     assert "forge2-tool-x" not in text                                   # mtc:* is rolled up in [BRANCH_ROUTING]
     assert "frontier_reference newest: sb.mesh_mirror" in text and "gauntlet_telemetry newest" in text and "package_pack" in text
+
+
+def _seed_rag(db: Path) -> None:
+    import sqlite3
+    conn = sqlite3.connect(db)
+    ents = [("review_staging:a", "review_staging", "pending card A", "MoE routing note", {"status": "pending_review", "kind": "harness_trap"}, "2026-12-17T01:00:00"),
+            ("review_staging:b", "review_staging", "approved card B", "", {"status": "approved"}, "2026-12-17T02:00:00"),
+            ("pat:moe", "distilled_patterns", "MoE expert offload", "when running a MoE gguf", {"tags": ["moe", "gguf"]}, "2026-12-17T03:00:00")]
+    conn.executemany("INSERT INTO rag2_entries (id,domain,title,when_to_use,payload_json,updated_at) VALUES (?,?,?,?,?,?)",
+                     [(i, d, t, w, json.dumps(p), ts) for i, d, t, w, p, ts in ents])
+    conn.execute("INSERT INTO bloom_steel (id,tool_name,error_code,status,created_at) VALUES ('bloom-1','model_validate','HANDLER','pending','2026-12-17T04:00:00')")
+    conn.execute("INSERT INTO bloom_steel (id,tool_name,error_code,status,created_at) VALUES ('bloom-2','x','','promoted','2026-12-17T05:00:00')")
+    conn.commit()
+    conn.close()
+
+
+def test_pending_recent_and_search_are_read_only_and_capped(env) -> None:
+    _seed_rag(env["db_path"])
+    before = env["db_path"].read_bytes()
+    text = D.pending_and_recent_section(env["db_path"])
+    assert "pending review_staging (1):" in text and "pending card A" in text and "approved card B" not in text.split("pending Bloom")[0]
+    assert "pending Bloom (1):" in text and "bloom-1" in text and "bloom-2" not in text
+    assert text.index("pat:moe") < text.index("review_staging:b")  # newest indexed first: id | collection/kind | title | timestamp
+    res = D.search_section(env["db_path"], "moe")
+    assert "[RAG2_SEARCH q='moe'] 2 match(es)" in res and "pat:moe" in res and "moe,gguf" in res and "2026-12-17T03:00:00" in res
+    assert "no matches" in D.search_section(env["db_path"], "zzz_nothing") and D.search_section(env["db_path"], "  ") == ""
+    assert "no matches" in D.search_section(env["db_path"], "%")  # LIKE wildcards are escaped, not interpreted
+    assert env["db_path"].read_bytes() == before  # strictly read-only
+    full = D.build_digest(**env, q="MoE")
+    assert all(x in full for x in SECTIONS + NEW_SECTIONS + ["[RAG2_SEARCH q='MoE']"]) and len(full) <= D.DIGEST_MAX_CHARS
+    assert "[RAG2_SEARCH" not in D.build_digest(**env)
+
+
+def test_pending_lists_are_capped(env) -> None:
+    import sqlite3
+    conn = sqlite3.connect(env["db_path"])
+    conn.executemany("INSERT INTO bloom_steel (id,tool_name,status,created_at) VALUES (?,?,?,?)",
+                     [(f"b{i}", "t", "pending", f"2026-12-17T00:{i:02d}:00") for i in range(30)])
+    conn.commit()
+    conn.close()
+    text = D.pending_and_recent_section(env["db_path"])
+    assert "pending Bloom (30):" in text and text.count("  b") >= D.PENDING_CAP and "... +10 more" in text
+
+
+def test_repos_dirty_paths_capped_and_routing_names_differing_branches(tmp_path: Path, env) -> None:
+    import subprocess
+    repo = tmp_path / "r"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    for i in range(20):
+        (repo / f"f{i:02d}.txt").write_text("x")
+    text = D.repos_section({"fluid-combat-movement": repo, "clean": D.REPO_ROOT / "nonexistent"})
+    assert "fluid-combat-movement:" in text and "dirty=20" in text and "f14.txt" in text and "f15.txt" not in text and "... +5 more" in text
+    assert "mule-quant-lab" not in D.default_repos() or (D.REPO_ROOT.parent / "mule-quant-lab").is_dir()
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    r = {"studio_build.mesh_mirror": {"mode": "hybrid", "pass_at_1": 0.5, "calls": 3}, "render_rig_views": {"mode": "hybrid", "pass_at_1": 0.5, "calls": 3}}
+    a.write_text(json.dumps({"routing": r}), encoding="utf-8")
+    b.write_text(json.dumps({"routing": {**r, "studio_build.mesh_mirror": {"mode": "local_locked", "pass_at_1": 1.0, "calls": 3}, "extra_only_there": r["render_rig_views"]}}), encoding="utf-8")
+    out = D.routing_section(a, b, tmp_path / "c.json")
+    assert "DIFFERS" in out and "differing branches (2): extra_only_there, sb.mesh_mirror" in out and "render_rig_views," not in out.split("differing")[1]
+    assert "differing" not in D.routing_section(a, a, tmp_path / "c.json")
+
+
+def test_gpu_hint_only_when_vram_high_and_no_llama(monkeypatch, tmp_path: Path) -> None:
+    calls = {"top": 0}
+    def fake_run(cmd, timeout=6.0):
+        return {"nvidia-smi": "5000 MiB, 12227 MiB", "tasklist": ""}[cmd[0]]
+    monkeypatch.setattr(D, "_run", fake_run)
+    monkeypatch.setattr(D, "gpu_top_processes", lambda n=3: calls.__setitem__("top", calls["top"] + 1) or "chrome.exe(pid 1) 900 MiB")
+    db = tmp_path / "r.sqlite"
+    D.ensure_rag2_db(db) if hasattr(D, "ensure_rag2_db") else __import__("bridge.rag2_store", fromlist=["x"]).ensure_rag2_db(db).close()
+    assert "gpu top users" in D.gpu_and_rag_section(db) and calls["top"] == 1
+    monkeypatch.setattr(D, "_run", lambda cmd, timeout=6.0: {"nvidia-smi": "500 MiB, 12227 MiB", "tasklist": ""}[cmd[0]])
+    assert "gpu top users" not in D.gpu_and_rag_section(db) and calls["top"] == 1
+    monkeypatch.setattr(D, "_run", lambda cmd, timeout=6.0: {"nvidia-smi": "5000 MiB, 12227 MiB", "tasklist": '"llama-server.exe","42","Console","1","9 K"'}[cmd[0]])
+    assert "gpu top users" not in D.gpu_and_rag_section(db) and "42" in D.gpu_and_rag_section(db)
+    def boom(n=3):
+        raise RuntimeError("x")
+    monkeypatch.setattr(D, "_run", fake_run)
+    monkeypatch.setattr(D, "gpu_top_processes", boom)
+    assert "gpu top users: unavailable" in D.gpu_and_rag_section(db)  # fails cleanly
+
+
+def test_telemetry_forensics_names_run_model_gguf_and_fault_detail(env) -> None:
+    import sqlite3
+    conn = sqlite3.connect(env["db_path"])
+    conn.execute("INSERT INTO branch_telemetry (timestamp,session_id,tool_branch,ai_family,model_tier,pass_at_1,error_code) VALUES ('2026-12-17T10:00:00','run-xyz','studio_build.mesh_mirror','local_qwen','q1_adapter',0.0,'CONTRACT')")
+    conn.commit()
+    conn.close()
+    rep = {"session": "run-xyz", "text_model": "qwen-forge-v2-Q4_K_M.gguf", "vision_model": "v.gguf",
+           "per_branch": {"mesh_mirror": {"misses": [{"fault": "CONTRACT: x", "fault_detail": "CONTRACT: missing key 'axis'\nsecond line"}]}}}
+    (env["db_path"].parent / "gauntlet_stage2b_report.json").write_text(json.dumps(rep), encoding="utf-8")
+    text = D.telemetry_section(env["db_path"], env["content_log_dir"])
+    assert f"store: {env['db_path']}" in text
+    assert "sb.mesh_mirror | run_id=run-xyz | model=local_qwen/qwen-forge-v2-Q4_K_M.gguf | CONTRACT: CONTRACT: missing key 'axis' second line" in text
+    (env["db_path"].parent / "gauntlet_stage2b_report.json").unlink()
+    assert "no fault_detail recorded" in D.telemetry_section(env["db_path"], env["content_log_dir"])
+
+
+def test_packs_flags_only_version_mismatched_uuids_and_counts_log_per_pack(tmp_path: Path) -> None:
+    def pack(root: Path, kind: str, folder: str, uuid: str, ver, name: str) -> None:
+        d = root / "com.mojang" / kind / folder
+        d.mkdir(parents=True)
+        (d / "manifest.json").write_text(json.dumps({"header": {"name": name, "uuid": uuid, "version": ver}}), encoding="utf-8")
+    r1, r2 = tmp_path / "Users" / "111111" / "games", tmp_path / "Users" / "222222" / "games"
+    pack(r1, "development_behavior_packs", "forge_sentinel_bp", "aaaaaaaa-0000-0000-0000-000000000001", [0, 2, 3], "forge_sentinel BP")
+    pack(r2, "development_behavior_packs", "forge_sentinel_bp", "aaaaaaaa-0000-0000-0000-000000000001", [0, 2, 2], "forge_sentinel BP")
+    pack(r1, "development_behavior_packs", "same", "bbbbbbbb-0000-0000-0000-000000000002", [1, 0, 0], "Same")
+    pack(r2, "development_behavior_packs", "same", "bbbbbbbb-0000-0000-0000-000000000002", [1, 0, 0], "Same")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "ContentLog2026-12-17_1.txt").write_text("\n".join([
+        "12:00:00[Scripting][warning]-FORGE_TEL {\"v\":1}",
+        "12:00:01[Blocks][error]-block_definitions | %APPDATA%/x/behavior_packs/MasterBlock | blocks/a.json | bad",
+        "12:00:02[Actor][error]-RealismCraft 2.7 | actor_definitions | p | e",
+        "12:00:03[Actor][warning]-RealismCraft 2.7 | actor_definitions | p | w",
+        "12:00:04[Scripting][error]-[Bedrock Airship] boom"]), encoding="utf-8")
+    text = D.packs_and_logs_section(logs, [r1 / "com.mojang", r2 / "com.mojang"])
+    assert "forge_sentinel BP version: Users/111111=0.2.3, Users/222222=0.2.2" in text
+    assert "version-mismatched duplicate UUIDs (1):" in text and "aaaaaaaa-0000" in text and "0.2.2" in text and "bbbbbbbb" not in text
+    assert "errors=3 warnings=1" in text and "MasterBlock: 1/0" in text and "RealismCraft 2.7: 1/1" in text and "Bedrock Airship: 1/0" in text
+    assert "FORGE_TEL" not in text
+
+
+def test_log_tail_per_repo_non_banner_lines_and_research_digest(tmp_path: Path) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    banner = ["**********************", "Windows PowerShell transcript start", "Start time: 2026"]
+    (logs / "a.log").write_text("\n".join(banner + [f"fluid-combat-movement step {i}" for i in range(15)]), encoding="utf-8")
+    (logs / "b.log").write_text("\n".join(banner + ["other"]), encoding="utf-8")
+    res = tmp_path / "research"
+    res.mkdir()
+    (res / "morning_research_digest.md").write_text("# Research\nfindings here", encoding="utf-8")
+    text = D.log_tail_section(tmp_path / "missing_rd.md", logs, 5, repo_names=["fluid-combat-movement", "ghost-repo"], research_dirs=[res])
+    assert "repo log fluid-combat-movement <- a.log (last 10 non-banner lines):" in text
+    assert "step 14" in text and "step 5" in text and "step 4" not in text.split("forge log")[0] and "Windows PowerShell transcript" not in text.split("forge log")[0]
+    assert "repo log ghost-repo: no log mentions it" in text
+    assert "research digest morning_research_digest.md" in text and "findings here" in text and "latest_rd.md: not present" not in text
+    none = D.log_tail_section(tmp_path / "missing_rd.md", logs, 5, research_dirs=[tmp_path / "empty"])
+    assert "latest_rd.md: not present (no research *.md in:" in none

@@ -1,25 +1,35 @@
-"""Plain-text status digest for RAG 2 (`GET /digest`): six compact sections, no HTML, no ANSI, <= DIGEST_MAX_CHARS.
+"""Plain-text status digest for RAG 2 (`GET /digest[?q=<term>]`): compact sections, no HTML, no ANSI, <= DIGEST_MAX_CHARS.
 
-CPU only: it shells out to git / nvidia-smi / tasklist and reads files; it never loads a model. bedrock-forge-2 is
+CPU only: it shells out to git / nvidia-smi / tasklist and reads files; it never loads a model, and every SQLite handle is opened read-only. bedrock-forge-2 is
 only read (git, data/config JSON, its telemetry_collector imported without writing bytecode).
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import subprocess
 import sys
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BF2_ROOT = REPO_ROOT.parent / "bedrock-forge-2"
 LOG_DIR = Path.home() / ".forge_logs"
 CONTENT_LOG_DIR = Path.home() / "AppData" / "Roaming" / "Minecraft Bedrock" / "logs"
-DIGEST_MAX_CHARS = 9500
+DIGEST_MAX_CHARS = 16000
+TRACKED_EXTRA = ("fluid-combat-movement", "bedrock-settlement-runtime", "mule-quant-lab")  # tracked when present on disk
+DIRTY_CAP = 15
+PENDING_CAP = 20
+RECENT_N = 10
+SEARCH_CAP = 12
+HIGH_GPU_MB = 3000          # used VRAM at/above this with no llama-server => name the top GPU processes
+REPO_LOG_LINES = 10
+REPO_LOG_SCAN = 12          # newest logs inspected for per-repo mentions
 RD_CHARS = 1200
 LOG_LINES = 35
 LOG_LINE_CHARS = 180
@@ -65,18 +75,60 @@ def _newest(directory: Path, pattern: str) -> Optional[Path]:
 
 
 # ---------------------------------------------------------------- sections
+def default_repos() -> Dict[str, Path]:
+    repos = {"bedrock-forge-2": BF2_ROOT, "mule-protocol": REPO_ROOT}
+    for name in TRACKED_EXTRA:
+        root = REPO_ROOT.parent / name
+        if root.is_dir():
+            repos[name] = root
+    return repos
+
+
 def repos_section(repos: Optional[Dict[str, Path]] = None) -> str:
-    repos = repos or {"bedrock-forge-2": BF2_ROOT, "mule-protocol": REPO_ROOT}
+    repos = repos or default_repos()
     lines = ["[REPOS]"]
     for name, root in repos.items():
         if not (root / ".git").exists():
             lines.append(f"{name}: not a git repo ({root})")
             continue
         head = _run(["git", "-C", str(root), "log", "-1", "--format=%h %s"])
-        dirty = _run(["git", "-C", str(root), "status", "--porcelain"])
-        n = len([ln for ln in dirty.splitlines() if ln.strip()]) if dirty or head else 0
+        dirty = [ln.strip() for ln in _run(["git", "-C", str(root), "status", "--porcelain"]).splitlines() if ln.strip()]
+        n = len(dirty) if dirty or head else 0
         lines.append(f"{name}: {head[:110] or 'unknown'} | dirty={n}")
+        if dirty:  # exact dirty paths, capped
+            lines += [f"    {ln[:120]}" for ln in dirty[:DIRTY_CAP]]
+            if len(dirty) > DIRTY_CAP:
+                lines.append(f"    ... +{len(dirty) - DIRTY_CAP} more")
     return "\n".join(lines)
+
+
+def _gpu_used_mb(gpu: str) -> Optional[int]:
+    m = re.match(r"\s*(\d+)\s*MiB", gpu or "")
+    return int(m.group(1)) if m else None
+
+
+def gpu_top_processes(n: int = 3) -> str:
+    """Top GPU-context processes. WDDM reports per-process VRAM as N/A, so then rank by working set and say so."""
+    out = _run(["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"], timeout=4)
+    rows = []
+    for ln in out.splitlines():
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) >= 3 and parts[0].isdigit():
+            rows.append((parts[0], Path(parts[1].replace("\\", "/")).name or parts[1], int(parts[2]) if parts[2].isdigit() else None))
+    if not rows:
+        return "unavailable (nvidia-smi lists no processes)"
+    if any(r[2] is not None for r in rows):
+        rows.sort(key=lambda r: -(r[2] or 0))
+        return ", ".join(f"{name}(pid {pid}) {mb if mb is not None else '?'} MiB" for pid, name, mb in rows[:n])
+    ws: Dict[str, int] = {}
+    for rec in _run(["tasklist", "/FO", "CSV", "/NH"], timeout=4).splitlines():
+        f = rec.strip('"').split('","')
+        if len(f) >= 5 and f[1].isdigit():
+            digits = re.sub(r"[^0-9]", "", f[4])
+            ws[f[1]] = int(digits) // 1024 if digits else 0  # K -> MB
+    rows.sort(key=lambda r: -ws.get(r[0], 0))
+    return "VRAM per process N/A under WDDM; ranked by working set: " + ", ".join(
+        f"{name}(pid {pid}) ws={ws.get(pid, '?')} MB" for pid, name, _ in rows[:n])
 
 
 def gpu_and_rag_section(db_path: Path) -> str:
@@ -89,12 +141,19 @@ def gpu_and_rag_section(db_path: Path) -> str:
         rag = f"entries={m['total']} last_indexed={m['last_indexed']}"
     except Exception as exc:  # the digest must render even if the DB is locked
         rag = f"unavailable ({type(exc).__name__})"
-    return "\n".join([
+    lines = [
         "[GPU_AND_RAG]",
         f"gpu_mem_used,total: {gpu or 'nvidia-smi unavailable'}",
         f"llama-server pids: {', '.join(pids) if pids else 'none (idle delta 0 MB from llama)'}",
-        f"rag2 :8768 {rag}",
-    ])
+    ]
+    used = _gpu_used_mb(gpu)
+    if not pids and used is not None and used >= HIGH_GPU_MB:
+        try:
+            lines.append(f"gpu top users (no llama-server, {used} MiB used): {gpu_top_processes()}")
+        except Exception as exc:
+            lines.append(f"gpu top users: unavailable ({type(exc).__name__})")
+    lines.append(f"rag2 :8768 {rag}")
+    return "\n".join(lines)
 
 
 def refinery_section(db_path: Path) -> str:
@@ -123,8 +182,83 @@ def _has_col(conn: sqlite3.Connection, table: str, col: str) -> bool:
     return any(r[1] == col for r in conn.execute(f"PRAGMA table_info({table})"))
 
 
+def _ro(db_path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+
+
+def _short(text: Any, n: int) -> str:
+    return clean(str(text or "")).replace("\n", " ").strip()[:n]
+
+
+def _payload(raw: str) -> Dict[str, Any]:
+    try:
+        v = json.loads(raw or "{}")
+        return v if isinstance(v, dict) else {}
+    except ValueError:
+        return {}
+
+
+def pending_and_recent_section(db_path: Path) -> str:
+    lines = ["[PENDING_AND_RECENT_RAG2]"]
+    try:
+        conn = _ro(db_path)
+        try:
+            review = [(i, t, ts) for i, t, pj, ts in conn.execute(
+                "SELECT id,title,payload_json,updated_at FROM rag2_entries WHERE domain='review_staging' ORDER BY updated_at DESC")
+                if "pending" in str(_payload(pj).get("status", "pending")).lower()]
+            bloom = conn.execute("SELECT id,tool_name,error_code,created_at FROM bloom_steel WHERE status='pending' ORDER BY created_at DESC").fetchall()
+            recent = conn.execute("SELECT id,domain,title,payload_json,updated_at FROM rag2_entries ORDER BY updated_at DESC, id LIMIT ?", (RECENT_N,)).fetchall()
+        finally:
+            conn.close()
+        lines.append(f"pending review_staging ({len(review)}):")
+        lines += [f"  {_short(i, 60)} | {_short(t, 70)} | {str(ts)[:19]}" for i, t, ts in review[:PENDING_CAP]] or ["  none"]
+        if len(review) > PENDING_CAP:
+            lines.append(f"  ... +{len(review) - PENDING_CAP} more")
+        lines.append(f"pending Bloom ({len(bloom)}):")
+        lines += [f"  {_short(i, 60)} | {_short(tool, 50)} {_short(err, 12)} | {str(ts)[:19]}" for i, tool, err, ts in bloom[:PENDING_CAP]] or ["  none"]
+        if len(bloom) > PENDING_CAP:
+            lines.append(f"  ... +{len(bloom) - PENDING_CAP} more")
+        lines.append(f"newest {RECENT_N} indexed: id | collection/kind | title | timestamp")
+        for i, dom, title, pj, ts in recent:
+            kind = _short(_payload(pj).get("kind", ""), 20)
+            lines.append(f"  {_short(i, 60)} | {dom}{'/' + kind if kind else ''} | {_short(title, 60)} | {str(ts)[:19]}")
+    except Exception as exc:
+        lines.append(f"unavailable ({type(exc).__name__}: {str(exc)[:80]})")
+    return "\n".join(lines)
+
+
+def search_section(db_path: Path, q: str) -> str:
+    """`/digest?q=<term>`: case-insensitive substring match over id / title / when_to_use / payload. Read-only."""
+    term = _short(q, 80)
+    if not term:
+        return ""
+    head = f"[RAG2_SEARCH q={term!r}]"
+    like = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    where = "(id LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\' OR when_to_use LIKE ?1 ESCAPE '\\' OR payload_json LIKE ?1 ESCAPE '\\')"
+    try:
+        conn = _ro(db_path)
+        try:
+            total = conn.execute(f"SELECT COUNT(*) FROM rag2_entries WHERE {where}", (like,)).fetchone()[0]
+            rows = conn.execute(f"SELECT id,domain,title,when_to_use,payload_json,updated_at FROM rag2_entries WHERE {where} "
+                                f"ORDER BY updated_at DESC, id LIMIT ?2", (like, SEARCH_CAP)).fetchall()
+        finally:
+            conn.close()
+    except Exception as exc:
+        return f"{head}\nunavailable ({type(exc).__name__}: {str(exc)[:80]})"
+    lines = [f"{head} {total} match(es), showing {len(rows)}: id | title | snippet | tags | timestamp"]
+    for i, dom, title, when, pj, ts in rows:
+        pl = _payload(pj)
+        tags = pl.get("tags") if isinstance(pl.get("tags"), list) else [pl.get("kind")] if pl.get("kind") else []
+        tag_text = ",".join(_short(t, 18) for t in tags[:5]) or "-"
+        lines.append(f"  {_short(i, 60)} | {_short(title, 60)} | {_short(when, 90) or '-'} | {dom},{tag_text} | {str(ts)[:19]}")
+    if not rows:
+        lines.append("  no matches")
+    return "\n".join(lines)
+
+
 def routing_section(routing_path: Path, forge2_data_path: Path, forge2_config_path: Path) -> str:
     lines = ["[BRANCH_ROUTING] branch | pass@1 | status | window_n"]
+    routing_diff = ""
     try:
         doc = json.loads(routing_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -151,10 +285,17 @@ def routing_section(routing_path: Path, forge2_data_path: Path, forge2_config_pa
         other = json.loads(forge2_data_path.read_text(encoding="utf-8"))
         same = other.get("routing") == doc.get("routing")
         sync = "IN SYNC" if same else "DIFFERS (run branch_policy --sync-forge2)"
+        if not same:
+            mine, theirs = doc.get("routing") or {}, other.get("routing") or {}
+            diff = sorted(b for b in set(mine) | set(theirs) if mine.get(b) != theirs.get(b))
+            names = [b.replace("studio_build.", "sb.").replace("mcp_tool_contracts:", "mtc:")[:40] for b in diff]
+            routing_diff = f"differing branches ({len(names)}): {', '.join(names[:20])}{' ...' if len(names) > 20 else ''}"
     except (OSError, ValueError):
         sync = "forge-2 data/branch_routing.json missing"
     cfg = "present" if forge2_config_path.is_file() else "missing"
     lines.append(f"forge-2 sync: {sync} | forge-2 config/branch_routing.json (rung policy): {cfg}")
+    if routing_diff:
+        lines.append(f"  {routing_diff}")
     return "\n".join(lines)
 
 
@@ -175,6 +316,43 @@ def _load_collector():
         return None
     finally:
         sys.dont_write_bytecode = old
+
+
+def _gauntlet_run_info(data_dir: Path, session: str, op: str) -> Tuple[str, str, str]:
+    """(text_model, vision_model, fault_detail) from the newest data/gauntlet*_report*.json that carries this session."""
+    try:
+        files = sorted(data_dir.glob("gauntlet*report*.json"), key=lambda f: f.stat().st_mtime, reverse=True)
+    except OSError:
+        return "", "", ""
+    for f in files[:6]:
+        try:
+            rep = json.loads(_read_text(f, 2_000_000))
+        except ValueError:
+            continue
+        if not isinstance(rep, dict) or rep.get("session") != session:
+            continue
+        misses = ((rep.get("per_branch") or {}).get(op) or {}).get("misses") or []
+        detail = next((m.get("fault_detail") or m.get("fault") for m in misses if isinstance(m, dict)), "")
+        return str(rep.get("text_model") or ""), str(rep.get("vision_model") or ""), str(detail or "")
+    return "", "", ""
+
+
+def fault_forensics(conn: sqlite3.Connection, db_path: Path, limit: int = 6) -> List[str]:
+    """Newest failing row per (branch, model, tier): run_id, model + gguf, one-line fault_detail, and the backing store."""
+    lines = [f"  forensics (store: {db_path}; fault_detail from data/gauntlet*report*.json when its session matches):"]
+    rows = conn.execute(
+        """SELECT tool_branch, ai_family, model_tier, session_id, error_code, timestamp FROM (
+               SELECT *, ROW_NUMBER() OVER (PARTITION BY tool_branch, ai_family, model_tier ORDER BY timestamp DESC, id DESC) AS rn
+               FROM branch_telemetry WHERE model_tier != 'frontier_reference' AND tool_branch NOT LIKE 'mcp_tool_contracts:%')
+           WHERE rn = 1 AND pass_at_1 < 1 ORDER BY timestamp DESC LIMIT ?""", (limit,)).fetchall()
+    if not rows:
+        return lines + ["    no failing newest rows"]
+    for br, fam, tier, session, err, ts in rows:
+        text_model, vision_model, detail = _gauntlet_run_info(db_path.parent, str(session or ""), br.replace("studio_build.", ""))
+        gguf = vision_model if fam == "local_gemma" else text_model if fam == "local_qwen" else ""
+        lines.append(f"    {br.replace('studio_build.', 'sb.')[:28]} | run_id={_short(session, 36) or '-'} | model={fam}/{_short(gguf, 40) or tier} "
+                     f"| {_short(err, 14) or '-'}: {_short(detail, 90) or 'no fault_detail recorded'} | {str(ts)[5:16]}")
+    return lines
 
 
 def telemetry_section(db_path: Path, content_log_dir: Path) -> str:
@@ -201,6 +379,10 @@ def telemetry_section(db_path: Path, content_log_dir: Path) -> str:
             fr = conn.execute(
                 "SELECT stage, tier, pass_at_1, timestamp FROM gauntlet_telemetry ORDER BY timestamp DESC, id DESC LIMIT 1"
             ).fetchone()
+            try:
+                forensic = fault_forensics(conn, db_path)
+            except Exception as exc:  # forensics are additive: never lose the rest of the section
+                forensic = [f"  forensics unavailable ({type(exc).__name__})"]
         finally:
             conn.close()
         if rows:
@@ -214,6 +396,7 @@ def telemetry_section(db_path: Path, content_log_dir: Path) -> str:
             lines.append(f"  frontier_reference newest: {ref[0].replace('studio_build.', 'sb.')} p@1={round(ref[2], 4)} {str(ref[1])[:19]}")
         if fr:
             lines.append(f"  gauntlet_telemetry newest (frontier scorecard): {fr[0]} | {fr[1]} | p@1={round(fr[2], 4)} {str(fr[3])[:19]}")
+        lines += forensic
     except Exception as exc:
         lines.append(f"gauntlet: unavailable ({type(exc).__name__})")
     log = _newest(content_log_dir, "ContentLog*.txt")
@@ -242,16 +425,150 @@ def telemetry_section(db_path: Path, content_log_dir: Path) -> str:
     return "\n".join(lines)
 
 
-def log_tail_section(rd_path: Path, log_dir: Path, log_lines: int = LOG_LINES) -> str:
+PACK_DIRS = ("development_behavior_packs", "development_resource_packs", "behavior_packs", "resource_packs")
+_LOG_LINE = re.compile(r"^\d\d:\d\d:\d\d\[([^\]]+)\]\[(error|warning)\]-(.*)", re.I)
+_PACK_PATH = re.compile(r"/(?:development_)?(?:behavior|resource)_packs/([^/ |]+)")
+
+
+def mojang_roots() -> List[Path]:
+    home = Path.home() / "AppData"
+    roots = sorted((home / "Roaming" / "Minecraft Bedrock" / "Users").glob("*/games/com.mojang"))
+    roots += sorted((home / "Local" / "Packages").glob("Microsoft.Minecraft*/LocalState/games/com.mojang"))
+    return [r for r in roots if r.is_dir()]
+
+
+def _root_label(root: Path) -> str:
+    owner = root.parent.parent  # <...>/Users/<id>/games/com.mojang or <...>/Packages/<pkg>/LocalState/games/com.mojang
+    if owner.parent.name == "Users":
+        return f"Users/{owner.name[-6:]}"
+    return next((x[:24] for x in root.parts if x.startswith("Microsoft.Minecraft")), owner.name[:24])
+
+
+def _scan_packs(root: Path) -> List[Tuple[str, str, str, str]]:
+    """(uuid, version, name, kind/folder) for every pack manifest one level under the pack folders."""
+    out = []
+    for d in PACK_DIRS:
+        try:
+            manifests = list((root / d).glob("*/manifest.json"))
+        except OSError:
+            continue
+        for m in manifests:
+            hdr = (_payload(_read_text(m, 200_000)).get("header") or {})
+            ver = hdr.get("version")
+            out.append((str(hdr.get("uuid", "")).lower(), ".".join(map(str, ver)) if isinstance(ver, list) else str(ver or "?"),
+                        str(hdr.get("name", m.parent.name)), f"{d}/{m.parent.name}"))
+    return [r for r in out if r[0]]
+
+
+def _pack_of(category: str, msg: str) -> str:
+    first = msg.split(" | ")[0].strip()
+    br = re.match(r"\[([^\]]{1,40})\]", msg)
+    path = _PACK_PATH.search(msg.replace("\\", "/"))
+    if br:
+        return br.group(1)
+    if path:
+        return path.group(1)[:30]
+    if " | " in msg and not re.fullmatch(r"[a-z0-9_]+", first):
+        return first[:30]
+    return f"({category})"
+
+
+def packs_and_logs_section(content_log_dir: Path, roots: Optional[Sequence[Path]] = None) -> str:
+    lines = ["[PACKS_AND_LOGS]"]
+    roots = list(mojang_roots() if roots is None else roots)
+    seen: Dict[str, Dict[str, List[str]]] = {}
+    sentinel: List[str] = []
+    for root in roots:
+        label = _root_label(root)
+        found = None
+        for uuid, ver, name, where in _scan_packs(root):
+            seen.setdefault(uuid, {}).setdefault(ver, []).append(f"{label}:{where.split('/')[-1][:22]}")
+            if "forge_sentinel" in (name + where).lower() and "resource" not in where.split("/")[0]:
+                found = ver
+        sentinel.append(f"{label}={found or 'absent'}")
+    lines.append(f"com.mojang roots ({len(roots)}); forge_sentinel BP version: {', '.join(sentinel) or 'n/a'}")
+    clash = [(u, v) for u, v in seen.items() if len(v) > 1]
+    if clash:
+        lines.append(f"version-mismatched duplicate UUIDs ({len(clash)}):")
+        for u, v in clash[:8]:
+            lines.append(f"  {u[:13]}.. " + " vs ".join(f"{ver} [{', '.join(w[:2])}]" for ver, w in sorted(v.items())))
+    else:
+        lines.append("version-mismatched duplicate UUIDs: none")
+    log = _newest(content_log_dir, "ContentLog*.txt")
+    if log is None:
+        lines.append("ContentLog: none found")
+        return "\n".join(lines)
+    counts: Dict[str, List[int]] = {}
+    for ln in _read_text(log, CONTENT_LOG_TAIL_BYTES, tail=True).splitlines():
+        m = _LOG_LINE.match(ln)
+        if not m or "FORGE_TEL" in ln:
+            continue
+        c = counts.setdefault(_pack_of(m.group(1), m.group(3)), [0, 0])
+        c[0 if m.group(2).lower() == "error" else 1] += 1
+    lines.append(f"{log.name}: errors={sum(c[0] for c in counts.values())} warnings={sum(c[1] for c in counts.values())} (per pack, errors/warnings):")
+    top = sorted(counts.items(), key=lambda kv: -(kv[1][0] * 1000 + kv[1][1]))
+    lines += [f"  {name[:32]}: {e}/{w}" for name, (e, w) in top[:8]] or ["  clean"]
+    if len(top) > 8:
+        lines.append(f"  ... +{len(top) - 8} more packs")
+    return "\n".join(lines)
+
+
+_BANNER = re.compile(r"^(\*{4,}|={4,}|-{6,}|Windows PowerShell transcript|Transcript started|Username:|RunAs User:|Configuration Name:|"
+                    r"Machine:|Host Application:|Process ID:|PSVersion:|PSEdition:|PSCompatibleVersions:|BuildVersion:|CLRVersion:|"
+                    r"WSManStackVersion:|PSRemotingProtocolVersion:|SerializationVersion:|Start time:|End time:|Command start time:)", re.I)
+
+
+def _research_digest(rd_path: Path, extra_dirs: Iterable[Path]) -> Tuple[Optional[Path], List[str]]:
+    if rd_path.is_file():
+        return rd_path, []
+    dirs: List[Path] = []
+    env = os.environ.get("FORGE_RESEARCH_DIR")
+    for d in ([Path(env)] if env else []) + list(extra_dirs):
+        if d not in dirs:
+            dirs.append(d)
+    pat = re.compile(r"research|digest|(^|[_.-])rd([_.-]|$)", re.I)
+    cands = []
+    for d in dirs:
+        try:
+            cands += [f for f in d.glob("*.md") if f.is_file() and f.name not in (rd_path.name, "latest_rd.md") and pat.search(f.name)]  # the configured name is rd_path itself
+        except OSError:
+            pass
+    return (max(cands, key=lambda f: f.stat().st_mtime) if cands else None), [str(d) for d in dirs]
+
+
+def _repo_log_tails(log_dir: Path, names: Sequence[str]) -> List[str]:
+    """Last REPO_LOG_LINES non-banner lines of the newest log that mentions each tracked repo."""
+    try:
+        logs = sorted((f for f in log_dir.glob("*.log") if f.is_file()), key=lambda f: f.stat().st_mtime, reverse=True)[:REPO_LOG_SCAN]
+    except OSError:
+        return []
+    bodies = {f: [ln.rstrip() for ln in clean(_read_text(f, 200_000, tail=True)).split("\n") if ln.strip() and not _BANNER.match(ln.strip())] for f in logs}
+    out: List[str] = []
+    for name in names:
+        hit = next((f for f in logs if any(name.lower() in ln.lower() for ln in bodies[f])), None)
+        if hit is None:
+            out.append(f"repo log {name}: no log mentions it")
+            continue
+        out.append(f"repo log {name} <- {hit.name} (last {REPO_LOG_LINES} non-banner lines):")
+        out += [f"  {ln[:LOG_LINE_CHARS]}" for ln in bodies[hit][-REPO_LOG_LINES:]]
+    return out
+
+
+def log_tail_section(rd_path: Path, log_dir: Path, log_lines: int = LOG_LINES, repo_names: Sequence[str] = (),
+                     research_dirs: Iterable[Path] = ()) -> str:
     lines = ["[LOG_TAIL_AND_RD]"]
-    rd = clean(_read_text(rd_path, RD_CHARS * 4)).strip()[:RD_CHARS] if rd_path.is_file() else ""
-    lines.append(f"latest_rd.md (first {RD_CHARS} chars):" if rd else "latest_rd.md: not present")
+    rd_file, searched = _research_digest(rd_path, research_dirs)
+    rd = clean(_read_text(rd_file, RD_CHARS * 4)).strip()[:RD_CHARS] if rd_file else ""
     if rd:
+        lines.append(f"latest_rd.md (first {RD_CHARS} chars):" if rd_file == rd_path else f"research digest {rd_file.name} (newest *.md; first {RD_CHARS} chars):")
         lines.append(rd)
+    else:
+        lines.append("latest_rd.md: not present" + (f" (no research *.md in: {'; '.join(searched)})" if searched else ""))
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
         pass
+    lines += _repo_log_tails(log_dir, repo_names)
     newest = _newest(log_dir, "*.log")
     if newest is None:
         lines.append(f"forge log: none in {log_dir} (run scripts/start_forge_log.ps1)")
@@ -264,26 +581,43 @@ def log_tail_section(rd_path: Path, log_dir: Path, log_lines: int = LOG_LINES) -
 
 
 # ---------------------------------------------------------------- assembly
+def _safe(name: str, fn: Callable[[], str]) -> str:
+    try:
+        return fn()
+    except Exception as exc:  # one broken section must never take the whole digest down
+        return f"[{name}]\nunavailable ({type(exc).__name__}: {str(exc)[:80]})"
+
+
 def build_digest(*, db_path: Optional[Path] = None, repos: Optional[Dict[str, Path]] = None, routing_path: Optional[Path] = None,
                  forge2_data_path: Optional[Path] = None, forge2_config_path: Optional[Path] = None,
                  content_log_dir: Optional[Path] = None, rd_path: Optional[Path] = None, log_dir: Optional[Path] = None,
-                 max_chars: int = DIGEST_MAX_CHARS) -> str:
+                 max_chars: int = DIGEST_MAX_CHARS, q: str = "", mojang_roots_override: Optional[Sequence[Path]] = None) -> str:
     from bridge.rag2_store import RAG2_DB_PATH
     db = db_path or RAG2_DB_PATH
-    parts = [
-        repos_section(repos),
-        gpu_and_rag_section(db),
-        refinery_section(db),
-        routing_section(routing_path or REPO_ROOT / "data" / "branch_routing.json",
-                        forge2_data_path or BF2_ROOT / "data" / "branch_routing.json",
-                        forge2_config_path or BF2_ROOT / "config" / "branch_routing.json"),
-        telemetry_section(db, content_log_dir or CONTENT_LOG_DIR),
+    repos = repos or default_repos()
+    clog = content_log_dir or CONTENT_LOG_DIR
+    rd = rd_path or REPO_ROOT / "data" / "latest_rd.md"
+    logs = log_dir or LOG_DIR
+    jobs: List[Tuple[str, Callable[[], str]]] = [
+        ("REPOS", lambda: repos_section(repos)),
+        ("GPU_AND_RAG", lambda: gpu_and_rag_section(db)),
+        ("REFINERY", lambda: refinery_section(db)),
+        ("PENDING_AND_RECENT_RAG2", lambda: pending_and_recent_section(db)),
+        ("BRANCH_ROUTING", lambda: routing_section(routing_path or REPO_ROOT / "data" / "branch_routing.json",
+                                                   forge2_data_path or BF2_ROOT / "data" / "branch_routing.json",
+                                                   forge2_config_path or BF2_ROOT / "config" / "branch_routing.json")),
+        ("LATEST_TELEMETRY_AND_GAUNTLET", lambda: telemetry_section(db, clog)),
+        ("PACKS_AND_LOGS", lambda: packs_and_logs_section(clog, mojang_roots_override)),
     ]
+    if q.strip():
+        jobs.insert(4, ("RAG2_SEARCH", lambda: search_section(db, q)))
+    with ThreadPoolExecutor(max_workers=6) as pool:  # git / nvidia-smi / log parsing overlap instead of adding up
+        parts = [f.result() for f in [pool.submit(_safe, name, fn) for name, fn in jobs]]
     head = f"RAG2 DIGEST {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}\n\n" + "\n\n".join(parts) + "\n\n"
-    # the log tail is the elastic section: drop its oldest lines first so the six sections always fit under the cap
+    # the log tail is the elastic section: drop its oldest lines first so every section always fits under the cap
     n = LOG_LINES
     while True:
-        text = clean(head + log_tail_section(rd_path or REPO_ROOT / "data" / "latest_rd.md", log_dir or LOG_DIR, n))
+        text = clean(head + log_tail_section(rd, logs, n, repo_names=list(repos), research_dirs=[rd.parent, REPO_ROOT / "research", logs]))
         if len(text) <= max_chars or n <= 0:
             break
         n -= 5
