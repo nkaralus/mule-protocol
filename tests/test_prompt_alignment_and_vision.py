@@ -199,3 +199,23 @@ def test_vision_records_are_class_balanced_to_20_percent_each() -> None:
         assert views.count("sheet") == views.count("zoom") == 3
     legacy = export_bench.build_vision_records(gate, balance=False)
     assert legacy["balanced"] is False
+
+
+def test_balanced_vision_set_has_clean_legends_and_no_label_conflicts(tmp_path: Path) -> None:
+    import hashlib
+    import pytest
+    pairs = mutate_spatial.generate_mutations_for_geo(_golden_entity_geo(), target_file="demo.geo.json", render_som=True,
+                                                      som_dir=tmp_path / "som", crop_to_locus=True)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "pure_steel_dpo_gates.jsonl").write_text("\n".join(json.dumps(p) for p in pairs) + "\n", encoding="utf-8")
+    res = export_bench.export_all(ensure_and_path(tmp_path), out, routing_path=tmp_path / "none.json", vision_balance=True)
+    rows = _rows(Path(res["vision_sft_path"]))
+    if not res.get("vision_balanced"):
+        pytest.skip("fixture rig does not yield all four balanced defect classes")
+    sha = lambda r: hashlib.sha256(Path(r["image"]).read_bytes()).hexdigest()
+    clean = [r for r in rows if r["clean"]]
+    assert clean and all(r["legend"] and r["neutral_spec"].get("bone_count") for r in clean)  # no empty-legend shortcut
+    defect_hashes = [sha(r) for r in rows if not r["clean"]]
+    assert len(set(defect_hashes)) == len(defect_hashes)  # every defect row a distinct image
+    assert not set(defect_hashes) & {sha(r) for r in clean}  # no pixels under both a REJECT and a CLEAN label

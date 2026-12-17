@@ -130,6 +130,54 @@ def _stable(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
+_SHA_CACHE: Dict[str, str] = {}
+
+
+def _img_sha(path: Any) -> str:
+    """SHA-256 of an image file's bytes (cached); a missing file falls back to a hash of the path string."""
+    key = str(path or "")
+    if key not in _SHA_CACHE:
+        try:
+            _SHA_CACHE[key] = hashlib.sha256(Path(key).read_bytes()).hexdigest()
+        except OSError:
+            _SHA_CACHE[key] = "path:" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return _SHA_CACHE[key]
+
+
+def _clean_zoom_path(clean_img: str, bone: str) -> Path:
+    p = Path(clean_img)
+    return p.with_name(f"{p.stem}_{bone}_zoom.png")
+
+
+def _defect_visible(r: Dict[str, Any], view: str) -> bool:
+    """False when the mutation leaves the render unchanged (e.g. a UV-only overflow): such a row would carry a REJECT
+    label on pixels identical to a CLEAN image. Compared by SHA-256 against the matching clean sheet / clean bone zoom."""
+    if view == "sheet":
+        return bool(r.get("mutated_som_image")) and _img_sha(r["mutated_som_image"]) != _img_sha(r.get("clean_som_image"))
+    z = r.get("mutated_zoom_image")
+    if not z:
+        return False
+    cz = _clean_zoom_path(str(r.get("clean_som_image")), str(r.get("target_bone")))
+    return not cz.is_file() or _img_sha(z) != _img_sha(cz)
+
+
+def _holdout_tail(out: List[Dict[str, Any]], frac: float = 0.15) -> List[Dict[str, Any]]:
+    """Order rows so the file's last round(n * frac) rows (the held-out tail eval / Gauntlet use) are a class-spread
+    sample. With every image SHA-256 unique across the file, the train head and the tail share no image hash."""
+    n_h = max(1, int(round(len(out) * frac)))
+    by_cls: Dict[str, List[Dict[str, Any]]] = {}
+    for r in out:
+        by_cls.setdefault(str(r.get("error_code") or "CLEAN"), []).append(r)
+    tail: List[Dict[str, Any]] = []
+    classes = sorted(by_cls)
+    while len(tail) < n_h and any(by_cls.values()):
+        for c in classes:
+            if by_cls[c] and len(tail) < n_h:
+                tail.append(by_cls[c].pop())
+    taken = {id(r) for r in tail}
+    return [r for r in out if id(r) not in taken] + tail
+
+
 def build_vision_records(
     gate_rows: List[Dict[str, Any]], *, seed: int = 20261214, zoom_share: float = VISION_ZOOM_SHARE,
     clean_share: float = VISION_CLEAN_SHARE, balance: bool = True,
@@ -163,11 +211,28 @@ def build_vision_records(
     balanced = bool(balance) and all(by_code.values())
     balanced_k = 0
     if balanced:
-        balanced_k = min(len(v) for v in by_code.values())
-        chosen_rows = []
-        for code in VISION_BALANCED_DEFECTS:  # `usable` is stable-sorted: the same k records per class on every run
-            for i, r in enumerate(by_code[code][:balanced_k]):
-                chosen_rows.append((r, "zoom" if (i % 2 == 0 and r.get("mutated_zoom_image")) else "sheet"))
+        picked: Dict[str, List[Tuple[Dict[str, Any], str]]] = {}
+        seen_hash: set = set()
+        for code in VISION_BALANCED_DEFECTS:  # `usable` is stable-sorted: the same records per class on every run
+            order: List[Tuple[Dict[str, Any], str]] = []
+            for i, r in enumerate(by_code[code]):  # alternate zoom / sheet by record index; fall back to the visible view
+                views = ["zoom", "sheet"] if i % 2 == 0 else ["sheet", "zoom"]
+                for view in views:
+                    if view == "zoom" and not r.get("mutated_zoom_image"):
+                        continue
+                    if not _defect_visible(r, view):
+                        continue
+                    img_key = _img_sha(r["mutated_zoom_image"] if view == "zoom" else r["mutated_som_image"])
+                    if img_key in seen_hash:  # one row per distinct image across the whole file
+                        continue
+                    seen_hash.add(img_key)
+                    order.append((r, view))
+                    break
+            picked[code] = order
+        balanced = all(picked.values())
+        if balanced:
+            balanced_k = min(len(v) for v in picked.values())
+            chosen_rows = [c for code in VISION_BALANCED_DEFECTS for c in picked[code][:balanced_k]]
 
     out: List[Dict[str, Any]] = []
 
@@ -202,10 +267,20 @@ def build_vision_records(
                 continue
     clean_pool = sorted(clean_models.items(), key=lambda kv: _stable(kv[0]))
     sheet_pool, zoom_pool = [], []
+    gate_legend: Dict[str, Tuple[List[Dict[str, Any]], Dict[str, Any]]] = {}
+    for r in usable:  # fallback: the clean sheet's own bone legend + blind spec as carried by its counterfactual rows
+        gate_legend.setdefault(r["clean_som_image"], (r["som_legend"], r.get("neutral_spec") or {}))
+    for img in sorted(gate_legend, key=_stable):
+        clean_models.setdefault(img, {})
+    clean_pool = sorted(clean_models.items(), key=lambda kv: _stable(kv[0]))
+    defect_hashes = {_img_sha(r["image"]) for r in out} if balanced else set()  # balanced set: no image under two labels
     for img, model in clean_pool:
         legend = som_pins.bone_legend(model)
         nspec = som_pins.neutral_spec_for_model(model, Path(img).name.replace("_clean.png", ".geo.json"))
-        sheet_pool.append((img, "sheet", legend, nspec))
+        if not legend and img in gate_legend:  # `chosen` is a remediation patch, not a geo model: use the gate-row legend
+            legend, nspec = gate_legend[img][0], gate_legend[img][1]
+        if _img_sha(img) not in defect_hashes:
+            sheet_pool.append((img, "sheet", legend, nspec))
         try:
             pins = som_pins.pin_positions(model)
         except Exception:
@@ -214,18 +289,31 @@ def build_vision_records(
             zp = Path(img).with_name(f"{Path(img).stem}_{e['bone']}_zoom.png")
             if not zp.is_file() and Path(img).is_file():
                 som_pins.zoom_crop(Path(img), (pins.get(e["bone"]) or [None])[0], zp)
-            if zp.is_file():
+            if zp.is_file() and _img_sha(zp) not in defect_hashes:
                 zoom_pool.append((str(zp), "zoom", legend, nspec))
-    n_clean_zoom = n_clean // 2 if zoom_pool else 0
+    zoom_pool = sorted({_img_sha(z[0]): z for z in zoom_pool}.values(), key=lambda z: _stable(z[0]))  # distinct crops only
+    n_clean_sheet = min(len(sheet_pool), n_clean // 2) if sheet_pool else 0
+    n_clean_zoom = n_clean - n_clean_sheet if zoom_pool else 0
     n_clean_sheet = n_clean - n_clean_zoom if sheet_pool else 0
     clean_rows: List[Tuple[str, str, List[Dict[str, Any]], Dict[str, Any]]] = []
-    for pool, k in ((sheet_pool, n_clean_sheet), (zoom_pool, n_clean_zoom)):
-        for i in range(k):  # cycle deterministically when fewer distinct clean images exist than negatives needed
-            clean_rows.append(pool[i % len(pool)] + ())
+    if balanced:  # round-robin over rigs (sheet first, then bone zooms) so no single rig dominates the CLEAN class
+        per_rig: Dict[str, List[Any]] = {}
+        for item in sheet_pool + zoom_pool:
+            per_rig.setdefault(str(item[3].get("stem") or item[0]), []).append(item)
+        rr: List[Any] = []
+        for rnd in range(max((len(v) for v in per_rig.values()), default=0)):
+            rr.extend(per_rig[st][rnd] for st in sorted(per_rig) if rnd < len(per_rig[st]))
+        clean_rows = [rr[i % len(rr)] for i in range(n_clean)] if rr else []
+    else:
+        for pool, k in ((sheet_pool, n_clean_sheet), (zoom_pool, n_clean_zoom)):
+            for i in range(k):  # cycles only if fewer distinct clean images exist than negatives needed
+                clean_rows.append(pool[i % len(pool)] + ())
     for i, (img, view, legend, nspec) in enumerate(clean_rows):
         out.append(_row(f"vis-clean-{view}-{i}-{_stable(img)[:8]}", img, view, None, None, legend, nspec, True))
 
     random.Random(seed).shuffle(out)
+    if balanced:
+        out = _holdout_tail(out)
     n_clean_out = sum(1 for r in out if r["clean"])
     return {
         "records": out, "defect_count": n_defect, "clean_count": n_clean_out,
