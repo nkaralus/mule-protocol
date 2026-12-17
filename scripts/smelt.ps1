@@ -16,6 +16,12 @@
   Skip Stage A (Qwen): no snapshot, SFT/DPO/GRPO training, eval or GGUF export for qwen-forge-v1, so `-TrainQLoRA -SkipStageA -ForceStageB` runs only Stage B (Gemma vision inspector). Also honoured by -EvalOnly. Cannot be combined with -SkipStageB or -Round2.
 .PARAMETER SkipPrep
   Skip every CPU prep step before training (Tier 2 Smelter + Offline Replay Crucible, mutate_spatial, export_bench) so the datasets already on disk (e.g. the class-balanced 140-row data/pure_steel_vision_sft.jsonl) are trained on exactly as they are. Fails fast if a needed dataset is missing. Cannot be combined with -Round2 (its curriculum is built in those steps).
+.PARAMETER StageBEpochs
+  Stage B (Gemma vision inspector) training epochs (default 5). -MaxSteps > 0 still caps total steps.
+.PARAMETER StageBLearningRate
+  Stage B peak learning rate (default 1.2e-4), cosine decay.
+.PARAMETER StageBWarmupRatio
+  Stage B warmup as a fraction of total optimizer steps (default 0.1).
 .PARAMETER SkipStageB
   Train / eval / export only Stage A (Qwen). Implied automatically while data/active_models.json has gemma_inspector.promoted = true (see -ForceStageB).
 .PARAMETER ForceStageB
@@ -43,6 +49,9 @@ param(
     [string]$VisionModel = "unsloth/gemma-4-E2B-it-unsloth-bnb-4bit",
     [switch]$SkipStageA,
     [switch]$SkipPrep,
+    [ValidateRange(1, 20)][int]$StageBEpochs = 5,
+    [ValidateRange(1e-6, 1e-3)][double]$StageBLearningRate = 1.2e-4,
+    [ValidateRange(0.0, 0.5)][double]$StageBWarmupRatio = 0.1,
     [switch]$SkipStageB,
     [switch]$ForceStageB,
     [switch]$ForceExportGguf,
@@ -249,6 +258,9 @@ try {
         # quotes inside (PS 5.1 strips them when passing -c). Parameters travel through environment variables.
         $env:MULE_MAX_STEPS = "$MaxSteps"
         $env:MULE_VISION_MODEL = $VisionModel
+        $env:MULE_B_EPOCHS = "$StageBEpochs"
+        $env:MULE_B_LR = $StageBLearningRate.ToString('R', [cultureinfo]::InvariantCulture)
+        $env:MULE_B_WARMUP = $StageBWarmupRatio.ToString('R', [cultureinfo]::InvariantCulture)
         $env:PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True"
         $env:TOKENIZERS_PARALLELISM = "false"
         $env:PYTHONUNBUFFERED = "1"
@@ -449,6 +461,9 @@ from trl import SFTConfig, SFTTrainer
 
 OUT = 'data/gemma4-inspector-v1'
 MAX_STEPS = int(os.environ.get('MULE_MAX_STEPS', '0'))
+B_EPOCHS = int(os.environ.get('MULE_B_EPOCHS', '5'))
+B_LR = float(os.environ.get('MULE_B_LR', '1.2e-4'))
+B_WARMUP = float(os.environ.get('MULE_B_WARMUP', '0.1'))
 src = Path('data/pure_steel_vision_sft.jsonl')
 if src.is_file() and src.stat().st_size > 0:
     rows = [json.loads(l) for l in src.read_text(encoding='utf-8').splitlines() if l.strip()]
@@ -470,11 +485,12 @@ if src.is_file() and src.stat().st_size > 0:
         finetune_attention_modules=True, finetune_mlp_modules=True, r=16, lora_alpha=32, lora_dropout=0, bias='none',
         random_state=3407, use_gradient_checkpointing='unsloth')
     FastVisionModel.for_training(model)
+    print('STAGE_B_CONFIG base=' + os.environ['MULE_VISION_MODEL'] + ' fresh_lora=True resume=False epochs=%d lr=%g sched=cosine warmup=%g r=16 alpha=32' % (B_EPOCHS, B_LR, B_WARMUP))
     SFTTrainer(model=model, processing_class=tokenizer, data_collator=UnslothVisionDataCollator(model, tokenizer),
         train_dataset=convs, args=SFTConfig(
             output_dir=OUT + '/_runs/vision', per_device_train_batch_size=1, gradient_accumulation_steps=8,
-            optim='paged_adamw_8bit', num_train_epochs=2, max_steps=(MAX_STEPS if MAX_STEPS > 0 else -1),
-            learning_rate=1e-4, bf16=True, fp16=False, logging_steps=1, save_strategy='no', report_to='none',
+            optim='paged_adamw_8bit', num_train_epochs=B_EPOCHS, max_steps=(MAX_STEPS if MAX_STEPS > 0 else -1),
+            learning_rate=B_LR, lr_scheduler_type='cosine', warmup_ratio=B_WARMUP, bf16=True, fp16=False, logging_steps=1, save_strategy='no', report_to='none',
             remove_unused_columns=False, dataset_text_field='', dataset_kwargs={'skip_prepare_dataset': True},
             max_length=2048, seed=3407, max_grad_norm=0.5)).train()
     model.save_pretrained(OUT)
