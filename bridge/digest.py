@@ -48,7 +48,8 @@ def clean(text: str) -> str:
 
 def _run(cmd: List[str], timeout: float = 6.0) -> str:
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace",
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # no console flash / spawn cost under pythonw
         return r.stdout.strip() if r.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -109,7 +110,22 @@ def _gpu_used_mb(gpu: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
+_GPU_CACHE: Dict[str, Any] = {"at": 0.0, "text": ""}
+GPU_CACHE_S = 10.0
+
+
 def gpu_top_processes(n: int = 3) -> str:
+    """Cached for GPU_CACHE_S seconds: the two extra nvidia-smi / tasklist spawns dominate the digest's latency."""
+    import time
+    now = time.monotonic()
+    if _GPU_CACHE["text"] and now - _GPU_CACHE["at"] < GPU_CACHE_S:
+        return _GPU_CACHE["text"]
+    text = _gpu_top_processes(n)
+    _GPU_CACHE.update(at=now, text=text)
+    return text
+
+
+def _gpu_top_processes(n: int = 3) -> str:
     """Top GPU-context processes. WDDM reports per-process VRAM as N/A, so then rank by working set and say so."""
     out = _run(["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"], timeout=4)
     rows = []

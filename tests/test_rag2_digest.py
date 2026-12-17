@@ -284,3 +284,12 @@ def test_moe_lab_docs_are_surfaced_read_only_in_log_tail(tmp_path: Path) -> None
     assert "research/*.md -> new_findings.md" in text and "fresh findings" in text and "old" not in text.split("fresh findings")[1][:20]
     assert D.lab_docs_lines(tmp_path / "absent") == [] and D.lab_docs_lines(None) == []
     assert {p: p.read_bytes() for p in lab.rglob("*") if p.is_file() and p.name not in ("new_findings.md", "old.md")} == before
+
+
+def test_gpu_top_processes_is_cached_for_a_few_seconds(monkeypatch) -> None:
+    n = {"calls": 0}
+    monkeypatch.setattr(D, "_gpu_top_processes", lambda k=3: n.__setitem__("calls", n["calls"] + 1) or f"top#{n['calls']}")
+    monkeypatch.setitem(D._GPU_CACHE, "text", "")
+    assert D.gpu_top_processes() == "top#1" and D.gpu_top_processes() == "top#1" and n["calls"] == 1
+    monkeypatch.setitem(D._GPU_CACHE, "at", D._GPU_CACHE["at"] - D.GPU_CACHE_S - 1)  # expire
+    assert D.gpu_top_processes() == "top#2"
