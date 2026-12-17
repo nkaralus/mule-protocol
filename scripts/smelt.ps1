@@ -14,6 +14,8 @@
   Stage B base model (default Gemma 4 E2B 4-bit: fits 12 GB VRAM / 16 GB RAM; E4B needs ~12 GB free host RAM to offload).
 .PARAMETER SkipStageA
   Skip Stage A (Qwen): no snapshot, SFT/DPO/GRPO training, eval or GGUF export for qwen-forge-v1, so `-TrainQLoRA -SkipStageA -ForceStageB` runs only Stage B (Gemma vision inspector). Also honoured by -EvalOnly. Cannot be combined with -SkipStageB or -Round2.
+.PARAMETER SkipPrep
+  Skip every CPU prep step before training (Tier 2 Smelter + Offline Replay Crucible, mutate_spatial, export_bench) so the datasets already on disk (e.g. the class-balanced 140-row data/pure_steel_vision_sft.jsonl) are trained on exactly as they are. Fails fast if a needed dataset is missing. Cannot be combined with -Round2 (its curriculum is built in those steps).
 .PARAMETER SkipStageB
   Train / eval / export only Stage A (Qwen). Implied automatically while data/active_models.json has gemma_inspector.promoted = true (see -ForceStageB).
 .PARAMETER ForceStageB
@@ -40,6 +42,7 @@ param(
     [bool]$ExportGguf = $true,
     [string]$VisionModel = "unsloth/gemma-4-E2B-it-unsloth-bnb-4bit",
     [switch]$SkipStageA,
+    [switch]$SkipPrep,
     [switch]$SkipStageB,
     [switch]$ForceStageB,
     [switch]$ForceExportGguf,
@@ -51,6 +54,7 @@ param(
 $ErrorActionPreference = "Stop"
 if ($SkipStageA -and $SkipStageB) { throw "-SkipStageA and -SkipStageB together would skip every stage." }
 if ($SkipStageA -and $Round2) { throw "-SkipStageA and -Round2 are mutually exclusive (Round 2 only reshapes Stage A DPO data)." }
+if ($SkipPrep -and $Round2) { throw "-SkipPrep and -Round2 are mutually exclusive (Round 2 builds its curriculum in the prep steps)." }
 $stageAApproved = $false; $stageBApproved = $false
 if ($Round2 -and $EvalOnly) { throw "-Round2 and -EvalOnly are mutually exclusive (Round2 trains, EvalOnly never does)." }
 if ($Round2) { $TrainQLoRA = $true }  # Round 2 is a training run
@@ -121,6 +125,15 @@ function Save-PrevSnapshot([string]$Key, [string]$Adapter) {
         Write-Host "[Snapshot] $Key : no promoted adapter on disk; eval will compare against base_model." -ForegroundColor DarkYellow
         return
     }
+    # An adapter written AFTER the registry's `updated` stamp is an unpromoted run (e.g. a -MaxSteps smoke test): copying it
+    # would destroy the good -prev copy, so keep the existing snapshot instead.
+    try {
+        $upd = [datetime]$doc.$Key.updated
+        if ((Get-Item (Join-Path $src "adapter_model.safetensors")).LastWriteTime -gt $upd -and (Test-Path $dst)) {
+            Write-Warning "[Snapshot] $Key : $Adapter is newer than its promotion stamp (unpromoted run); keeping existing $Adapter-prev."
+            return
+        }
+    } catch { }
     if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }  # only our own previous snapshot
     Copy-Item -Recurse -Force $src $dst
     if (Test-Path (Join-Path $dst "_runs")) { Remove-Item -Recurse -Force (Join-Path $dst "_runs") }
@@ -191,33 +204,42 @@ try {
         return  # the finally block below restarts RAG 2 and prints free disk
     }
 
-    Write-Host "[Smelt Mode] Running Tier 2 Smelter + Offline Replay Crucible..." -ForegroundColor Cyan
-    & $PyExe -m mule_protocol.smelt --replay
-    if ($LASTEXITCODE -ne 0) { throw "mule_protocol.smelt failed ($LASTEXITCODE)" }
-
-    if ($Round2) {
-        # Canonical Round 2 curriculum: export (counterfactual pool preserved) -> mutate -> export with the 60/40 mix.
-        Write-Host "[Round 2] 1/3 export_bench (preserving counterfactuals)..." -ForegroundColor Cyan
-        & $PyExe -m mule_protocol.export_bench
-        if ($LASTEXITCODE -ne 0) { throw "export_bench (round 2, step 1) failed ($LASTEXITCODE)" }
-        Write-Host "[Round 2] 2/3 mutate_spatial --engine bedrock --render-som --crop-to-locus..." -ForegroundColor Cyan
-        & $PyExe -m mule_protocol.mutate_spatial --engine bedrock --render-som --crop-to-locus
-        if ($LASTEXITCODE -ne 0) { throw "mutate_spatial (round 2, step 2) failed ($LASTEXITCODE)" }
-        Write-Host "[Round 2] 3/3 export_bench --round2-mix (60% real / 40% counterfactual, mean-1.0 weights)..." -ForegroundColor Cyan
-        & $PyExe -m mule_protocol.export_bench --round2-mix
-        if ($LASTEXITCODE -ne 0) { throw "export_bench --round2-mix failed ($LASTEXITCODE)" }
-        if (-not (Test-Path (Join-Path $RepoRoot "data\pure_steel_round2_mix.jsonl"))) { throw "pure_steel_round2_mix.jsonl was not written" }
-        $env:MULE_ROUND2 = "1"
+    if ($SkipPrep) {
+        Write-Host "[Smelt Mode] -SkipPrep: Tier 2 Smelter, mutate_spatial and export_bench skipped; training on the datasets already on disk." -ForegroundColor DarkYellow
+        $need = @()
+        if (-not $SkipStageB) { $need += "data\pure_steel_vision_sft.jsonl" }
+        if (-not $SkipStageA) { $need += "data\pure_steel_sft.jsonl", "data\pure_steel_dpo_syntax.jsonl", "data\pure_steel_dpo_gates.jsonl" }
+        foreach ($f in $need) { if (-not (Test-Path (Join-Path $RepoRoot $f))) { throw "-SkipPrep: required dataset missing: $f (run once without -SkipPrep)." } }
     } else {
-    Write-Host "[Smelt Mode] Running Bedrock Counterfactual Spatial Mutator (--render-som)..." -ForegroundColor Cyan
-    & $PyExe -m mule_protocol.mutate_spatial --engine bedrock --render-som
-    if ($LASTEXITCODE -ne 0) { throw "mule_protocol.mutate_spatial failed ($LASTEXITCODE)" }
+        Write-Host "[Smelt Mode] Running Tier 2 Smelter + Offline Replay Crucible..." -ForegroundColor Cyan
+        & $PyExe -m mule_protocol.smelt --replay
+        if ($LASTEXITCODE -ne 0) { throw "mule_protocol.smelt failed ($LASTEXITCODE)" }
 
-    Write-Host "[Smelt Mode] Exporting SFT, Two-Tier DPO, & 2x2 SoM Vision datasets..." -ForegroundColor Cyan
-    $exportArgs = @("-m", "mule_protocol.export_bench")
-    if ($IncludeThought) { $exportArgs += "--include-thought" }
-    & $PyExe @exportArgs
-    if ($LASTEXITCODE -ne 0) { throw "mule_protocol.export_bench failed ($LASTEXITCODE)" }
+        if ($Round2) {
+            # Canonical Round 2 curriculum: export (counterfactual pool preserved) -> mutate -> export with the 60/40 mix.
+            Write-Host "[Round 2] 1/3 export_bench (preserving counterfactuals)..." -ForegroundColor Cyan
+            & $PyExe -m mule_protocol.export_bench
+            if ($LASTEXITCODE -ne 0) { throw "export_bench (round 2, step 1) failed ($LASTEXITCODE)" }
+            Write-Host "[Round 2] 2/3 mutate_spatial --engine bedrock --render-som --crop-to-locus..." -ForegroundColor Cyan
+            & $PyExe -m mule_protocol.mutate_spatial --engine bedrock --render-som --crop-to-locus
+            if ($LASTEXITCODE -ne 0) { throw "mutate_spatial (round 2, step 2) failed ($LASTEXITCODE)" }
+            Write-Host "[Round 2] 3/3 export_bench --round2-mix (60% real / 40% counterfactual, mean-1.0 weights)..." -ForegroundColor Cyan
+            & $PyExe -m mule_protocol.export_bench --round2-mix
+            if ($LASTEXITCODE -ne 0) { throw "export_bench --round2-mix failed ($LASTEXITCODE)" }
+            if (-not (Test-Path (Join-Path $RepoRoot "data\pure_steel_round2_mix.jsonl"))) { throw "pure_steel_round2_mix.jsonl was not written" }
+            $env:MULE_ROUND2 = "1"
+        } else {
+        Write-Host "[Smelt Mode] Running Bedrock Counterfactual Spatial Mutator (--render-som)..." -ForegroundColor Cyan
+        & $PyExe -m mule_protocol.mutate_spatial --engine bedrock --render-som
+        if ($LASTEXITCODE -ne 0) { throw "mule_protocol.mutate_spatial failed ($LASTEXITCODE)" }
+
+        Write-Host "[Smelt Mode] Exporting SFT, Two-Tier DPO, & 2x2 SoM Vision datasets..." -ForegroundColor Cyan
+        $exportArgs = @("-m", "mule_protocol.export_bench")
+        if ($IncludeThought) { $exportArgs += "--include-thought" }
+        & $PyExe @exportArgs
+        if ($LASTEXITCODE -ne 0) { throw "mule_protocol.export_bench failed ($LASTEXITCODE)" }
+        }
+
     }
 
     if ($TrainQLoRA) {
