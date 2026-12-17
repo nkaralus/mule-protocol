@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "updated_at": "2026-12-16T23:46:54.489094+00:00",
+  "updated_at": "2026-12-17T15:11:55.512250+00:00",
   "window": 12,
   "since_ts": null,
   "routing": {
@@ -189,7 +189,7 @@
       "temper_proposal": true,
       "min_samples": 10,
       "sample_count": 13,
-      "pass_at_1": 0.3077,
+      "pass_at_1": 0.3846,
       "gbnf_forced_token_rate": 0.0,
       "calls": 13,
       "forced_rate_basis": "llama_cpp_gbnf"
@@ -319,14 +319,12 @@
       "gbnf_forced_token_rate_hf_estimate": 0.0
     },
     "studio_build.mesh_mirror": {
-      "quadrant": "MID",
-      "mode": "probation",
+      "quadrant": "Q1",
+      "mode": "local_locked",
       "rung": 1,
       "weight_multiplier": 1.0,
-      "min_samples": 10,
-      "sample_count": 12,
-      "pass_at_1": 0.8333,
-      "gbnf_forced_token_rate": 0.0043,
+      "pass_at_1": 1.0,
+      "gbnf_forced_token_rate": 0.0,
       "calls": 12,
       "forced_rate_basis": "llama_cpp_gbnf"
     },
@@ -399,6 +397,7 @@
     "studio_build.mesh_auto_uv",
     "studio_build.mesh_bevel_chamfer",
     "studio_build.mesh_extrude_taper",
+    "studio_build.mesh_mirror",
     "studio_build.paint_pbr"
   ],
   "frontier_escalate": [
