@@ -82,3 +82,38 @@ def test_start_forge_log_helper_script() -> None:
     p = D.REPO_ROOT / "scripts" / "start_forge_log.ps1"
     s = p.read_text(encoding="utf-8")
     assert "Start-Transcript" in s and ".forge_logs" in s and "AddDays(-$KeepDays)" in s and "function Start-ForgeLog" in s
+
+
+def test_routing_rolls_up_mtc_branches_and_lists_only_exceptions(env) -> None:
+    routing = {f"mcp_tool_contracts:forge2-tool-t{i}": {"mode": "rung2_escalate", "pass_at_1": 0.5, "calls": 2} for i in range(9)}
+    routing["studio_build.compile_geo"] = {"mode": "frontier_escalate", "pass_at_1": 0.0769, "calls": 13}
+    routing["render_rig_views"] = {"mode": "frontier_escalate", "pass_at_1": 0.3077, "calls": 13}
+    env["routing_path"].write_text(json.dumps({"window": 20, "routing": routing}), encoding="utf-8")
+    text = D.routing_section(env["routing_path"], env["routing_path"], env["forge2_config_path"])
+    assert "mtc:* (9 branches): min=0.5 max=0.5 | rung2_escalate" in text
+    assert "forge2-tool-t0" not in text and "sb.compile_geo | 0.0769" in text and "render_rig_views | 0.3077" in text
+    routing["mcp_tool_contracts:forge2-tool-t9"] = {"mode": "hybrid", "pass_at_1": 0.9, "calls": 2}
+    env["routing_path"].write_text(json.dumps({"window": 20, "routing": routing}), encoding="utf-8")
+    text = D.routing_section(env["routing_path"], env["routing_path"], env["forge2_config_path"])
+    assert "mtc:* (10 branches): min=0.5 max=0.9" in text and "mtc:forge2-tool-t9 | 0.9 | hybrid" in text and "t0" not in text
+
+
+def test_telemetry_reports_latest_run_per_branch_and_model(env) -> None:
+    import sqlite3
+    conn = sqlite3.connect(env["db_path"])
+    conn.execute("INSERT INTO gauntlet_telemetry (timestamp,tier,stage,pass_at_1,first_pass_mcaddon_yield,gbnf_forced_token_rate,latency_ms,error_code) VALUES ('2026-12-13T21:25:33','frontier','package_pack',1.0,0,0,0,'')")
+    rows = [("2026-12-13T10:00:00", "render_rig_views", "antigravity", "frontier", 1.0, ""),
+            ("2026-12-16T22:00:00", "render_rig_views", "local_gemma", "q1_adapter", 0.0, "WRONG_CODE"),
+            ("2026-12-16T22:01:00", "render_rig_views", "local_gemma", "q1_adapter", 0.0, "WRONG_CODE"),
+            ("2026-12-16T22:02:00", "render_rig_views", "local_gemma", "q1_adapter", 1.0, ""),
+            ("2026-12-16T22:03:00", "mcp_tool_contracts:forge2-tool-x", "antigravity", "frontier", 1.0, ""),
+            ("2026-12-16T23:00:00", "studio_build.mesh_mirror", "antigravity", "frontier_reference", 1.0, "")]
+    conn.executemany("INSERT INTO branch_telemetry (timestamp,tool_branch,ai_family,model_tier,pass_at_1,error_code) VALUES (?,?,?,?,?,?)", rows)
+    conn.commit()
+    conn.close()
+    text = D.telemetry_section(env["db_path"], env["content_log_dir"])
+    assert "newest 2026-12-16T22:02:00" in text
+    assert "render_rig_views | local_gemma | q1_adapter | 1.0/0.333(3)" in text and "WRONG_CODE" in text
+    assert "render_rig_views | antigravity | frontier" in text          # the frontier run stays a separate row
+    assert "forge2-tool-x" not in text                                   # mtc:* is rolled up in [BRANCH_ROUTING]
+    assert "frontier_reference newest: sb.mesh_mirror" in text and "gauntlet_telemetry newest" in text and "package_pack" in text

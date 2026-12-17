@@ -21,3 +21,7 @@ data/gauntlet_stage2a_report_run1_whitespace_bug.json
 data/pure_steel_round2_mix.jsonl
 unsloth_compiled_cache/
 .forge_bus.sqlite
+
+# generated: GGUF exports and per-run VRAM snapshots
+models/gguf/
+data/stage*_vram_before.txt

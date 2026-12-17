@@ -10,6 +10,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -129,9 +130,21 @@ def routing_section(routing_path: Path, forge2_data_path: Path, forge2_config_pa
     except (OSError, ValueError):
         return "\n".join(lines + ["data/branch_routing.json missing or unreadable"])
     window = doc.get("window")
+    mtc: Dict[str, Dict[str, Any]] = {}
     for b, p in sorted((doc.get("routing") or {}).items()):
-        short = b.replace("mcp_tool_contracts:", "mtc:").replace("studio_build.", "sb.")
+        if b.startswith("mcp_tool_contracts:"):
+            mtc[b] = p
+            continue
+        short = b.replace("studio_build.", "sb.")
         lines.append(f"{short[:38]} | {p.get('pass_at_1')} | {p.get('mode')} | {p.get('calls')}")
+    if mtc:
+        scores = [float(p.get("pass_at_1") or 0.0) for p in mtc.values()]
+        modes = sorted({str(p.get("mode")) for p in mtc.values()})
+        lines.append(f"mtc:* ({len(mtc)} branches): min={min(scores)} max={max(scores)} | {','.join(modes)}")
+        common = Counter((round(float(p.get("pass_at_1") or 0.0), 4), str(p.get("mode"))) for p in mtc.values()).most_common(1)[0][0]
+        for b, p in mtc.items():  # only exceptions to the majority (score, mode) get their own line
+            if (round(float(p.get("pass_at_1") or 0.0), 4), str(p.get("mode"))) != common:
+                lines.append(f"  {b.replace('mcp_tool_contracts:', 'mtc:')[:36]} | {p.get('pass_at_1')} | {p.get('mode')} | {p.get('calls')}")
     since = doc.get("since_ts")
     lines.append(f"window={window if window is not None else 'n/a'} since_ts={since or '-'} updated={str(doc.get('updated_at'))[:19]}")
     try:
@@ -169,17 +182,38 @@ def telemetry_section(db_path: Path, content_log_dir: Path) -> str:
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
+            # Newest run per (branch, model/role): branch_telemetry carries the Stage 2B q1_adapter / inspector runs;
+            # gauntlet_telemetry only holds the old frontier scorecard rows, so it is shown as one reference line.
             rows = conn.execute(
-                """SELECT stage, tier, pass_at_1, gbnf_forced_token_rate, timestamp FROM gauntlet_telemetry g
-                   WHERE id = (SELECT MAX(id) FROM gauntlet_telemetry WHERE stage = g.stage) ORDER BY timestamp DESC LIMIT 12"""
+                """SELECT tool_branch, ai_family, model_tier, timestamp, pass_at_1, gbnf_forced_token_rate, error_code, n, avg_p1,
+                          (SELECT error_code FROM branch_telemetry b WHERE b.tool_branch = t.tool_branch AND b.ai_family = t.ai_family
+                             AND b.model_tier = t.model_tier AND b.error_code != '' GROUP BY error_code ORDER BY COUNT(*) DESC, error_code LIMIT 1)
+                   FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY tool_branch, ai_family, model_tier ORDER BY timestamp DESC, id DESC) AS rn,
+                                COUNT(*) OVER (PARTITION BY tool_branch, ai_family, model_tier) AS n,
+                                AVG(pass_at_1) OVER (PARTITION BY tool_branch, ai_family, model_tier) AS avg_p1
+                         FROM branch_telemetry WHERE model_tier != 'frontier_reference' AND tool_branch NOT LIKE 'mcp_tool_contracts:%') t
+                   WHERE rn = 1 ORDER BY timestamp DESC, tool_branch LIMIT 24"""
             ).fetchall()
+            ref = conn.execute(
+                """SELECT tool_branch, timestamp, pass_at_1 FROM branch_telemetry WHERE model_tier = 'frontier_reference'
+                   ORDER BY timestamp DESC, id DESC LIMIT 1"""
+            ).fetchone()
+            fr = conn.execute(
+                "SELECT stage, tier, pass_at_1, timestamp FROM gauntlet_telemetry ORDER BY timestamp DESC, id DESC LIMIT 1"
+            ).fetchone()
         finally:
             conn.close()
         if rows:
-            lines.append(f"gauntlet latest per branch (newest {str(rows[0][4])[:19]}):")
-            lines += [f"  {s} | {t} | p@1={round(p, 4)} | forced={round(f, 4)}" for s, t, p, f, _ in rows]
+            lines.append(f"latest run per (branch, model/role) (newest {str(rows[0][3])[:19]}): branch | model | tier | p@1 last/avg(n) | forced | top fault")
+            for br, fam, tier, ts, p1, forced, err, n, avg_p1, top in rows:
+                lines.append(f"  {br.replace('studio_build.', 'sb.')[:30]} | {fam} | {tier} | {round(p1, 4)}/{round(avg_p1, 3)}({n}) | "
+                             f"forced={round(forced, 4)} | {top or err or '-'} | {str(ts)[5:16]}")
         else:
-            lines.append("gauntlet: no rows")
+            lines.append("branch_telemetry: no rows")
+        if ref:
+            lines.append(f"  frontier_reference newest: {ref[0].replace('studio_build.', 'sb.')} p@1={round(ref[2], 4)} {str(ref[1])[:19]}")
+        if fr:
+            lines.append(f"  gauntlet_telemetry newest (frontier scorecard): {fr[0]} | {fr[1]} | p@1={round(fr[2], 4)} {str(fr[3])[:19]}")
     except Exception as exc:
         lines.append(f"gauntlet: unavailable ({type(exc).__name__})")
     log = _newest(content_log_dir, "ContentLog*.txt")
