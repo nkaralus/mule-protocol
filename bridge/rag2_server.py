@@ -252,6 +252,9 @@ class Rag2Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/":
             self._send(200, "text/html; charset=utf-8", HTML_CONSOLE.encode("utf-8"))
+        elif parsed.path == "/digest":
+            from bridge.digest import build_digest
+            self._send(200, "text/plain; charset=utf-8", build_digest().encode("utf-8"))
         elif parsed.path == "/api/rag2/manifest":
             self._json(200, rag2_manifest())
         elif parsed.path == "/api/rag2/search":
