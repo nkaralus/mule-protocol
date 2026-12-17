@@ -68,3 +68,22 @@ def test_mesh_mirror_schema_is_oneof_bones_xor_side():
     assert not v.is_valid(base)
     assert "oneOf" in G.contract_prompt("mesh_mirror") and "never both" in G.contract_prompt("mesh_mirror")
     assert "oneOf" not in G.task_grammar(G.build_tasks(("compile_geo_part",), 1)[0])["json_schema"]
+
+
+def test_compile_geo_prompt_states_patterns_closed_keys_and_joint_tolerance():
+    prompt = G.contract_prompt("compile_geo")
+    assert "^[a-z][a-z0-9_]{0,31}$" in prompt and "additionalProperties: false" in prompt
+    assert "joint_tolerance" in prompt  # in the property list (forge-2 9e31a19 schema) and in the note
+
+
+def test_compile_geo_miss_persists_exact_fault_and_payload_but_keeps_short_code():
+    bad = '{"op": "compile_geo", "rig": "Wyvern", "out": "wyvern_geo.geo.json", "spec": {"x": 1}}'
+    gen = lambda system, user: (bad, [], 1.0)  # noqa: E731
+    res = G.run_gauntlet(gen, branches=("compile_geo",), per_branch=1, log=False, frontier_roots=[])
+    b = res["per_branch"]["compile_geo"]
+    m = b["misses"][0]
+    assert b["top_faults"] == {"CONTRACT": 1}  # aggregation key is still the short code
+    assert m["fault"].startswith("CONTRACT:") and m["fault_detail"] == m["fault"] and len(m["fault_detail"]) > len("CONTRACT:")
+    assert m["payload"]["rig"] == "Wyvern" and m["final_fault"].startswith("CONTRACT:") and m["final_text"].startswith("{")
+    ok, fault = G.score_task({"op": "compile_geo", "expected": {}}, '{"op": "compile_geo", "rig": "wyvern", "joint_tolerance": 0.5}')
+    assert ok, fault

@@ -255,6 +255,10 @@ ARG_ALIASES: Dict[str, Dict[str, str]] = {"compile_geo_archetype": {"rig": "name
 # Argument groups the engine accepts exactly one member of (JSON-schema `oneOf`): giving two is an H_PARAM refusal.
 EXCLUSIVE_GROUPS: Dict[str, Tuple[str, ...]] = {"mesh_mirror": ("bones", "side")}
 CONTRACT_NOTES: Dict[str, str] = {
+    "compile_geo": "Only `rig` is required. `rig` and `out` must match ^[a-z][a-z0-9_]{0,31}$ (lowercase snake_case, 1-32 chars, no dots, "
+                   "spaces or file extensions); `identifier`, if given, must match ^geometry[.][a-z0-9_.]{1,64}$. No other keys are allowed "
+                   "(additionalProperties: false); `joint_tolerance` (number 0..8, default 0.5) is the only optional tuning key besides "
+                   "`kind` and `max_cubes`.",
     "compile_geo_archetype": "Give `name` (not rig) and `archetype` (not template); `name`, `archetype`, `scale` and `kind` are the only keys needed.",
     "mesh_mirror": "Give exactly one of `bones` (explicit list) or `side`, never both; `model` is always required. "
                    "When the request names the bones, emit `bones` and leave `side` out entirely.",
@@ -290,7 +294,8 @@ def score_task(task: Dict[str, Any], text: str) -> Tuple[bool, str]:
     try:
         jsonschema.Draft202012Validator(load_contract(task["op"])).validate(args)
     except jsonschema.ValidationError as e:
-        return False, "CONTRACT:" + e.message[:80]
+        where = e.json_path if getattr(e, "json_path", "$") not in ("", "$") else ""
+        return False, "CONTRACT:" + e.message[:160] + (f" @ {where}" if where else "")
     rule = _engine_rules(task["op"], args)
     if rule:
         return False, "CONTRACT:" + rule
@@ -387,7 +392,12 @@ def run_gauntlet(
         if not first_ok:
             code = first_fault.split(":")[0]
             b["faults"][code] = b["faults"].get(code, 0) + 1
-            b.setdefault("misses", []).append({"id": t["id"], "fault": first_fault, "recovered": bool(ok), "first_text": first_text[:240]})
+            miss = {"id": t["id"], "fault": first_fault, "recovered": bool(ok), "first_text": first_text[:240],
+                    # exact first-attempt failure for diagnosis; `fault` / error_code keep their short code semantics
+                    "fault_detail": first_fault, "payload": _first_object(first_text)}
+            if not ok:
+                miss["final_fault"], miss["final_text"] = fault, text[:600]
+            b.setdefault("misses", []).append(miss)
         if log:
             record_branch_event(tool_branch=f"studio_build.{t['op']}", ai_family="local_qwen", model_tier=LOCAL_TIER, rung=1,
                                 pass_at_1=1.0 if first_ok else 0.0, retry_count=retries, latency_ms=total_lat,

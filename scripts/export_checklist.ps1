@@ -55,7 +55,7 @@ $sb = New-Object System.Text.StringBuilder
 [void]$sb.AppendLine("# Master checklist ($stamp)")
 [void]$sb.AppendLine("")
 [void]$sb.AppendLine("## Open items (bedrock-forge-2 ROADMAP.md)")
-foreach ($l in (Get-OpenItems (Join-Path $Forge2Root "ROADMAP.md"))) { [void]$sb.AppendLine($l -replace '^\s*-\s', '- [ ] ') }
+foreach ($l in (Get-OpenItems (Join-Path $Forge2Root "ROADMAP.md"))) { [void]$sb.AppendLine(($l -replace '^\s*-\s', '- [ ] ')) }
 [void]$sb.AppendLine("")
 [void]$sb.AppendLine("## Last $Commits commits: bedrock-forge-2")
 foreach ($c in (Get-RecentCommits $Forge2Root $Commits)) { [void]$sb.AppendLine("- $c") }
