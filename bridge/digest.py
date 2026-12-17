@@ -22,7 +22,9 @@ BF2_ROOT = REPO_ROOT.parent / "bedrock-forge-2"
 LOG_DIR = Path.home() / ".forge_logs"
 CONTENT_LOG_DIR = Path.home() / "AppData" / "Roaming" / "Minecraft Bedrock" / "logs"
 DIGEST_MAX_CHARS = 16000
-TRACKED_EXTRA = ("fluid-combat-movement", "bedrock-settlement-runtime", "mule-quant-lab")  # tracked when present on disk
+MOE_LAB_NAME = "ai-local-model-moe-research-and-tool-repo"  # external MoE lab (read-only here): README + calibration + research digests
+TRACKED_EXTRA = ("fluid-combat-movement", "bedrock-settlement-runtime", MOE_LAB_NAME)  # tracked when present on disk
+LAB_DOC_CHARS = 700
 DIRTY_CAP = 15
 PENDING_CAP = 20
 RECENT_N = 10
@@ -554,8 +556,24 @@ def _repo_log_tails(log_dir: Path, names: Sequence[str]) -> List[str]:
     return out
 
 
+def lab_docs_lines(lab_root: Optional[Path]) -> List[str]:
+    """README.md, calibration/build_corpus.md and the newest research/*.md of the MoE lab repo (read-only, capped)."""
+    if lab_root is None or not lab_root.is_dir():
+        return []
+    out = [f"MoE lab {lab_root.name}:"]
+    docs: List[Tuple[str, Optional[Path]]] = [("README.md", lab_root / "README.md"), ("calibration/build_corpus.md", lab_root / "calibration" / "build_corpus.md"),
+                                              ("research/*.md", _newest(lab_root / "research", "*.md"))]
+    for label, path in docs:
+        if path is None or not path.is_file():
+            out.append(f"  {label}: not present")
+            continue
+        body = " ".join(clean(_read_text(path, LAB_DOC_CHARS * 4)).split())[:LAB_DOC_CHARS]
+        out.append(f"  {label}{'' if label == path.name or label.startswith(('README', 'calib')) else ' -> ' + path.name} (first {LAB_DOC_CHARS} chars): {body}")
+    return out
+
+
 def log_tail_section(rd_path: Path, log_dir: Path, log_lines: int = LOG_LINES, repo_names: Sequence[str] = (),
-                     research_dirs: Iterable[Path] = ()) -> str:
+                     research_dirs: Iterable[Path] = (), lab_root: Optional[Path] = None) -> str:
     lines = ["[LOG_TAIL_AND_RD]"]
     rd_file, searched = _research_digest(rd_path, research_dirs)
     rd = clean(_read_text(rd_file, RD_CHARS * 4)).strip()[:RD_CHARS] if rd_file else ""
@@ -568,6 +586,7 @@ def log_tail_section(rd_path: Path, log_dir: Path, log_lines: int = LOG_LINES, r
         log_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
         pass
+    lines += lab_docs_lines(lab_root)
     lines += _repo_log_tails(log_dir, repo_names)
     newest = _newest(log_dir, "*.log")
     if newest is None:
@@ -617,7 +636,8 @@ def build_digest(*, db_path: Optional[Path] = None, repos: Optional[Dict[str, Pa
     # the log tail is the elastic section: drop its oldest lines first so every section always fits under the cap
     n = LOG_LINES
     while True:
-        text = clean(head + log_tail_section(rd, logs, n, repo_names=list(repos), research_dirs=[rd.parent, REPO_ROOT / "research", logs]))
+        text = clean(head + log_tail_section(rd, logs, n, repo_names=list(repos), research_dirs=[rd.parent, REPO_ROOT / "research", logs],
+                                                        lab_root=repos.get(MOE_LAB_NAME)))
         if len(text) <= max_chars or n <= 0:
             break
         n -= 5

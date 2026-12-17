@@ -173,7 +173,7 @@ def test_repos_dirty_paths_capped_and_routing_names_differing_branches(tmp_path:
         (repo / f"f{i:02d}.txt").write_text("x")
     text = D.repos_section({"fluid-combat-movement": repo, "clean": D.REPO_ROOT / "nonexistent"})
     assert "fluid-combat-movement:" in text and "dirty=20" in text and "f14.txt" in text and "f15.txt" not in text and "... +5 more" in text
-    assert "mule-quant-lab" not in D.default_repos() or (D.REPO_ROOT.parent / "mule-quant-lab").is_dir()
+    assert "mule-quant-lab" not in D.default_repos() and (D.MOE_LAB_NAME in D.default_repos()) == (D.REPO_ROOT.parent / D.MOE_LAB_NAME).is_dir()
     a, b = tmp_path / "a.json", tmp_path / "b.json"
     r = {"studio_build.mesh_mirror": {"mode": "hybrid", "pass_at_1": 0.5, "calls": 3}, "render_rig_views": {"mode": "hybrid", "pass_at_1": 0.5, "calls": 3}}
     a.write_text(json.dumps({"routing": r}), encoding="utf-8")
@@ -260,3 +260,27 @@ def test_log_tail_per_repo_non_banner_lines_and_research_digest(tmp_path: Path) 
     assert "research digest morning_research_digest.md" in text and "findings here" in text and "latest_rd.md: not present" not in text
     none = D.log_tail_section(tmp_path / "missing_rd.md", logs, 5, research_dirs=[tmp_path / "empty"])
     assert "latest_rd.md: not present (no research *.md in:" in none
+
+
+def test_moe_lab_docs_are_surfaced_read_only_in_log_tail(tmp_path: Path) -> None:
+    lab = tmp_path / D.MOE_LAB_NAME
+    (lab / "calibration").mkdir(parents=True)
+    (lab / "research").mkdir()
+    (lab / "README.md").write_text("# MoE lab\n" + "readme " * 300, encoding="utf-8")
+    (lab / "calibration" / "build_corpus.md").write_text("# imatrix recipe\n35% code", encoding="utf-8")
+    (lab / "research" / "models_matrix.json").write_text("{}", encoding="utf-8")   # not *.md: ignored
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    before = {p: p.read_bytes() for p in lab.rglob("*") if p.is_file()}
+    text = D.log_tail_section(tmp_path / "none.md", logs, 5, lab_root=lab)
+    assert f"MoE lab {D.MOE_LAB_NAME}:" in text and "README.md (first 700 chars): # MoE lab readme" in text
+    assert "calibration/build_corpus.md (first 700 chars): # imatrix recipe 35% code" in text and "research/*.md: not present" in text
+    assert text.count("readme") <= 700 // 7 + 2                                      # capped
+    (lab / "research" / "old.md").write_text("old", encoding="utf-8")
+    import os
+    os.utime(lab / "research" / "old.md", (1, 1))
+    (lab / "research" / "new_findings.md").write_text("fresh findings", encoding="utf-8")
+    text = D.log_tail_section(tmp_path / "none.md", logs, 5, lab_root=lab)
+    assert "research/*.md -> new_findings.md" in text and "fresh findings" in text and "old" not in text.split("fresh findings")[1][:20]
+    assert D.lab_docs_lines(tmp_path / "absent") == [] and D.lab_docs_lines(None) == []
+    assert {p: p.read_bytes() for p in lab.rglob("*") if p.is_file() and p.name not in ("new_findings.md", "old.md")} == before

@@ -28,6 +28,17 @@ TRACKED_BRANCHES = (
 )
 
 
+EXTERNAL_LAB_TIER = "external_lab"  # a model that is not the production adapter: recorded, never routed on
+# model-name prefixes of the production adapters; anything else served through the gauntlet is an external lab model
+PRODUCTION_MODEL_PREFIX = {"text": "qwen-forge-", "vision": "gemma4-inspector-"}
+
+
+def is_production_model(model_name: str, kind: str = "text") -> bool:
+    """'' (legacy / unknown caller) counts as production so old rows and callers keep their meaning."""
+    name = str(model_name or "").strip().lower()
+    return not name or name.startswith(PRODUCTION_MODEL_PREFIX[kind])
+
+
 def record_branch_event(
     *,
     tool_branch: str,
@@ -42,14 +53,15 @@ def record_branch_event(
     session_id: str = "",
     db_path: Path = RAG2_DB_PATH,
     forced_rate_source: str = "",
+    model_name: str = "",
 ) -> None:
     conn = ensure_rag2_db(db_path)
     try:
         conn.execute(
             """INSERT INTO branch_telemetry
                (timestamp, session_id, tool_branch, ai_family, model_tier, rung,
-                pass_at_1, retry_count, latency_ms, error_code, gbnf_forced_token_rate, forced_rate_source)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                pass_at_1, retry_count, latency_ms, error_code, gbnf_forced_token_rate, forced_rate_source, model_name)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 datetime.now(timezone.utc).isoformat(),
                 session_id,
@@ -63,6 +75,7 @@ def record_branch_event(
                 str(error_code or ""),
                 float(gbnf_forced_token_rate or 0.0),
                 str(forced_rate_source or ""),
+                str(model_name or ""),
             ),
         )
         conn.commit()

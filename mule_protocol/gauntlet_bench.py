@@ -38,7 +38,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from bridge.rag2_store import RAG2_DB_PATH  # noqa: E402
-from mule_protocol.branch_report import record_branch_event  # noqa: E402
+from mule_protocol.branch_report import EXTERNAL_LAB_TIER, is_production_model, record_branch_event  # noqa: E402
 
 BF2_ROOT = REPO_ROOT.parent / "bedrock-forge-2"
 SCHEMA_DIR = BF2_ROOT / "schemas" / "studio_ops"
@@ -353,6 +353,8 @@ def run_gauntlet(
     from mule_protocol.eval_adapter import grammar_forced_tokens
 
     session = "gauntlet-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    # a model that is not the production adapter is recorded under its real name but in a tier the policy compiler ignores
+    local_tier = LOCAL_TIER if is_production_model(model_tag, "text") else EXTERNAL_LAB_TIER
     tasks = build_tasks(branches, per_branch)
     per: Dict[str, Dict[str, Any]] = {}
     for t in tasks:
@@ -399,10 +401,10 @@ def run_gauntlet(
                 miss["final_fault"], miss["final_text"] = fault, text[:600]
             b.setdefault("misses", []).append(miss)
         if log:
-            record_branch_event(tool_branch=f"studio_build.{t['op']}", ai_family="local_qwen", model_tier=LOCAL_TIER, rung=1,
+            record_branch_event(tool_branch=f"studio_build.{t['op']}", ai_family="local_qwen", model_tier=local_tier, rung=1,
                                 pass_at_1=1.0 if first_ok else 0.0, retry_count=retries, latency_ms=total_lat,
                                 error_code="" if first_ok else first_fault.split(":")[0], gbnf_forced_token_rate=rate,
-                                session_id=session, db_path=db_path, forced_rate_source=src)
+                                session_id=session, db_path=db_path, forced_rate_source=src, model_name=model_tag)
     card: Dict[str, Any] = {}
     baseline = getattr(generate, "vram_baseline_mb", None)
     for op, b in per.items():
@@ -639,7 +641,7 @@ def select_vision_rows(n: int, path: Optional[Path] = None) -> List[Dict[str, An
 
 def run_vision_leg(predict: Callable[[Dict[str, Any]], Dict[str, Any]], rows: List[Dict[str, Any]], *, db_path: Path = RAG2_DB_PATH,
                    log: bool = True, session: str = "", vram_sampler: Optional[Callable[[], Optional[int]]] = None,
-                   vram_baseline_mb: Optional[int] = None) -> Dict[str, Any]:
+                   vram_baseline_mb: Optional[int] = None, model_name: str = "") -> Dict[str, Any]:
     """render_rig_views: the Gemma inspector reads a Set-of-Mark sheet / zoom and must name the defect code.
     Pass = the predicted code equals the reference code. No grammar is applied to this branch (free JSON from a vision
     prompt), so the forced-token rate is reported as 0.0 with source `not_applicable` and never feeds the cage gate."""
@@ -678,10 +680,12 @@ def run_vision_leg(predict: Callable[[Dict[str, Any]], Dict[str, Any]], rows: Li
                            "expected_code": normalize_defect_code(expected.get("code")) or "CLEAN",
                            "predicted_code": normalize_defect_code(pred.get("code")) or "CLEAN" if parsed else None})
         if log:
-            record_branch_event(tool_branch=VISION_BRANCH, ai_family="local_gemma", model_tier=LOCAL_TIER, rung=1,
+            record_branch_event(tool_branch=VISION_BRANCH, ai_family="local_gemma",
+                                model_tier=LOCAL_TIER if is_production_model(model_name, "vision") else EXTERNAL_LAB_TIER, rung=1,
                                 pass_at_1=1.0 if passed else 0.0, retry_count=0, latency_ms=lat,
                                 error_code="" if passed else ("NO_JSON" if not parsed else ("WRONG_CODE" if vision_code_in_enum(pred.get("code")) else "OUT_OF_ENUM")),
-                                gbnf_forced_token_rate=0.0, session_id=session, db_path=db_path, forced_rate_source="not_applicable")
+                                gbnf_forced_token_rate=0.0, session_id=session, db_path=db_path, forced_rate_source="not_applicable",
+                                model_name=model_name)
     n = len(rows)
     return {"samples": n, "pass_at_1": round(ok_n / n, 4) if n else 0.0, "pass_after_retry": round(ok_n / n, 4) if n else 0.0,
             "json_parse_rate": round(parse_n / n, 4) if n else 0.0, "entity_or_bone_accuracy": round(bone_n / n, 4) if n else 0.0,
@@ -721,7 +725,8 @@ def run_llama_stage(branches: Tuple[str, ...], per_branch: int, *, db_path: Path
         with heavy_leg("vision:8081", vision_gguf, vision_port, mmproj=mmproj, ctx=8192) as (base, leg):
             # closed code enum (on by default; makes OUT_OF_ENUM impossible, so switch it off with --no-vision-grammar when diagnosing)
             card[VISION_BRANCH] = run_vision_leg(_vision_gguf_predict(base, grammar=None if not vision_grammar else _DEFAULT_GRAMMAR), rows, db_path=db_path, log=log, session=session,
-                                                 vram_sampler=gpu_used_mb, vram_baseline_mb=leg["vram_baseline_mb"])
+                                                 vram_sampler=gpu_used_mb, vram_baseline_mb=leg["vram_baseline_mb"],
+                                                 model_name=Path(vision_gguf).stem)
             leg["branches"] = [VISION_BRANCH]
         legs.append(leg)
     return {"ok": all(l.get("ok") for l in legs), "session": session, "backend": "llama.cpp", "stage": "2A",
@@ -735,6 +740,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Branch gauntlet: 12 tasks per studio_build sub-branch on the local q1 adapter.")
     ap.add_argument("--adapter", default="data/qwen-forge-v1")
     ap.add_argument("--db", default="")
+    ap.add_argument("--no-telemetry", action="store_true",
+                    help="score only: write nothing to branch_telemetry (use for external labs / other models; "
+                         "non-qwen-forge models are tagged model_tier=external_lab and ignored by compile_branch_policy anyway)")
     ap.add_argument("--branches", default=",".join(BRANCHES))
     ap.add_argument("--per-branch", "--samples", dest="per_branch", type=int, default=TASKS_PER_BRANCH,
                     help="samples per branch (--samples is an alias)")
@@ -763,7 +771,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             res = run_llama_stage(branches, args.per_branch, db_path=Path(args.db) if args.db else RAG2_DB_PATH,
                                   text_gguf=args.text_gguf, vision_gguf=args.vision_gguf, mmproj=args.mmproj,
                                   text_port=args.text_port, vision_port=args.vision_port, tol_mb=args.vram_tolerance_mb,
-                                  max_new_tokens=args.max_new_tokens, vision_grammar=args.vision_grammar)
+                                  max_new_tokens=args.max_new_tokens, vision_grammar=args.vision_grammar,
+                                  log=not args.no_telemetry)
         except (RuntimeError, FileNotFoundError, ValueError) as exc:
             print(json.dumps({"ok": False, "error": str(exc)}))
             return 4
@@ -782,7 +791,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     gen = _HFGenerator(str(adir), args.max_new_tokens)
     try:
         res = run_gauntlet(gen, branches=branches, per_branch=args.per_branch,
-                           db_path=Path(args.db) if args.db else RAG2_DB_PATH, model_tag=adir.name)
+                           db_path=Path(args.db) if args.db else RAG2_DB_PATH, model_tag=adir.name, log=not args.no_telemetry)
     finally:
         gen.close()
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
