@@ -31,7 +31,7 @@ RECENT_N = 10
 SEARCH_CAP = 12
 HIGH_GPU_MB = 3000          # used VRAM at/above this with no llama-server => name the top GPU processes
 REPO_LOG_LINES = 10
-REPO_LOG_SCAN = 12          # newest logs inspected for per-repo mentions
+REPO_LOG_SCAN = 24          # newest logs inspected for per-repo mentions
 RD_CHARS = 1200
 LOG_LINES = 35
 LOG_LINE_CHARS = 180
@@ -357,18 +357,25 @@ def _gauntlet_run_info(data_dir: Path, session: str, op: str) -> Tuple[str, str,
 
 def fault_forensics(conn: sqlite3.Connection, db_path: Path, limit: int = 6) -> List[str]:
     """Newest failing row per (branch, model, tier): run_id, model + gguf, one-line fault_detail, and the backing store."""
-    lines = [f"  forensics (store: {db_path}; fault_detail from data/gauntlet*report*.json when its session matches):"]
+    lines = [f"  forensics (store: {db_path}; model / gguf / fault_detail from SQLite, legacy rows fall back to data/gauntlet*report*.json):"]
+    have = {r[1] for r in conn.execute("PRAGMA table_info(branch_telemetry)").fetchall()}
+    extra = ", ".join(c if c in have else "''" for c in ("model_name", "gguf", "fault_detail"))
     rows = conn.execute(
-        """SELECT tool_branch, ai_family, model_tier, session_id, error_code, timestamp FROM (
+        f"""SELECT tool_branch, ai_family, model_tier, session_id, error_code, timestamp, {extra} FROM (
                SELECT *, ROW_NUMBER() OVER (PARTITION BY tool_branch, ai_family, model_tier ORDER BY timestamp DESC, id DESC) AS rn
                FROM branch_telemetry WHERE model_tier != 'frontier_reference' AND tool_branch NOT LIKE 'mcp_tool_contracts:%')
            WHERE rn = 1 AND pass_at_1 < 1 ORDER BY timestamp DESC LIMIT ?""", (limit,)).fetchall()
     if not rows:
         return lines + ["    no failing newest rows"]
-    for br, fam, tier, session, err, ts in rows:
-        text_model, vision_model, detail = _gauntlet_run_info(db_path.parent, str(session or ""), br.replace("studio_build.", ""))
-        gguf = vision_model if fam == "local_gemma" else text_model if fam == "local_qwen" else ""
-        lines.append(f"    {br.replace('studio_build.', 'sb.')[:28]} | run_id={_short(session, 36) or '-'} | model={fam}/{_short(gguf, 40) or tier} "
+    for br, fam, tier, session, err, ts, model_name, db_gguf, db_detail in rows:
+        text_model, vision_model, detail = ("", "", "")
+        if not (model_name and db_detail):  # legacy row (written before the columns existed): try the report JSON for this session
+            text_model, vision_model, detail = _gauntlet_run_info(db_path.parent, str(session or ""), br.replace("studio_build.", ""))
+        report_gguf = vision_model if fam == "local_gemma" else text_model if fam == "local_qwen" else ""
+        served = model_name or db_gguf or report_gguf or tier
+        gguf_note = f" [{_short(db_gguf, 40)}]" if db_gguf and db_gguf != served else ""
+        detail = db_detail or detail
+        lines.append(f"    {br.replace('studio_build.', 'sb.')[:28]} | run_id={_short(session, 36) or '-'} | model={fam}/{_short(served, 40)}{gguf_note} "
                      f"| {_short(err, 14) or '-'}: {_short(detail, 90) or 'no fault_detail recorded'} | {str(ts)[5:16]}")
     return lines
 
@@ -554,20 +561,48 @@ def _research_digest(rd_path: Path, extra_dirs: Iterable[Path]) -> Tuple[Optiona
     return (max(cands, key=lambda f: f.stat().st_mtime) if cands else None), [str(d) for d in dirs]
 
 
+_TYPO = re.compile(r"CommandNotFoundException|is not recognized as the name of a cmdlet|^\s*(At line:\d+ char:\d+|\+ (CategoryInfo|FullyQualifiedErrorId|~+)\b)", re.I)
+_TRANSCRIPT_NOISE = re.compile(r"^(Forge log:|Resume this session with|claude --resume\b|PS [A-Za-z]:\\[^>]*>\s*$)", re.I)
+
+
+def _is_typo_transcript(lines: Sequence[str]) -> bool:
+    """A shell transcript whose only substance is a mistyped command (claide ...) and its not-recognized error."""
+    real = [ln for ln in lines if not _TRANSCRIPT_NOISE.match(ln.strip())]
+    errs = [ln for ln in real if _TYPO.search(ln) or re.match(r"^\S+ : The term '", ln.strip()) or ln.strip().startswith(("or operable program", "the spelling of the name", "At line:", "+ "))]
+    prompts = [ln for ln in real if re.match(r"^PS [A-Za-z]:\\.*>\s*\S+", ln.strip())]
+    # every prompt line either is the typo itself or a plain relaunch; no other output
+    return bool(errs) and len(real) - len(errs) - len(prompts) <= 1
+
+
+def _mentions_repo(lines: Sequence[str], name: str, home: Optional[Path] = None) -> bool:
+    """The repo folder name as a path component (`...\\name`, `.../name`, `PS C:\\Users\\x\\name>`) or as a standalone word."""
+    low = name.lower()
+    pat = re.compile(r"(^|[\\/\s\"'`(\[,;=])" + re.escape(low) + r"($|[\\/>\s\"'`)\],;:.])")
+    return any(low in ln.lower() and pat.search(ln.lower()) for ln in lines)
+
+
 def _repo_log_tails(log_dir: Path, names: Sequence[str]) -> List[str]:
-    """Last REPO_LOG_LINES non-banner lines of the newest log that mentions each tracked repo."""
+    """Last REPO_LOG_LINES non-banner lines of the NEWEST (mtime) log that mentions each tracked repo.
+    Empty / banner-only transcripts and typo transcripts (`claide` -> not recognized) are never candidates."""
     try:
         logs = sorted((f for f in log_dir.glob("*.log") if f.is_file()), key=lambda f: f.stat().st_mtime, reverse=True)[:REPO_LOG_SCAN]
     except OSError:
         return []
-    bodies = {f: [ln.rstrip() for ln in clean(_read_text(f, 200_000, tail=True)).split("\n") if ln.strip() and not _BANNER.match(ln.strip())] for f in logs}
+    bodies: Dict[Path, List[str]] = {}
+    for f in logs:
+        lines = [ln.rstrip() for ln in clean(_read_text(f, 200_000, tail=True)).split("\n") if ln.strip() and not _BANNER.match(ln.strip())]
+        substantive = [ln for ln in lines if not _TRANSCRIPT_NOISE.match(ln.strip())]
+        if not substantive or _is_typo_transcript(lines):
+            continue
+        bodies[f] = lines
     out: List[str] = []
     for name in names:
-        hit = next((f for f in logs if any(name.lower() in ln.lower() for ln in bodies[f])), None)
+        hit = next((f for f in logs if f in bodies and _mentions_repo(bodies[f], name)), None)
         if hit is None:
             out.append(f"repo log {name}: no log mentions it")
             continue
-        out.append(f"repo log {name} <- {hit.name} (last {REPO_LOG_LINES} non-banner lines):")
+        stamp = datetime.fromtimestamp(hit.stat().st_mtime).strftime("%m-%d %H:%M")
+        out.append(f"repo log {name} <- {hit.name} (mtime {stamp}; last {REPO_LOG_LINES} non-banner lines):")
         out += [f"  {ln[:LOG_LINE_CHARS]}" for ln in bodies[hit][-REPO_LOG_LINES:]]
     return out
 

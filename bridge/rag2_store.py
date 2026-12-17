@@ -228,6 +228,9 @@ def ensure_rag2_db(db_path: Path = RAG2_DB_PATH) -> sqlite3.Connection:
         "forced_rate_source": "TEXT NOT NULL DEFAULT ''",
         # the model / GGUF / adapter that actually served the run ('' = legacy row written before this column existed)
         "model_name": "TEXT NOT NULL DEFAULT ''",
+        # the GGUF / adapter file name that served it, and the first miss's one-line failure text (<=160 chars); '' on legacy rows
+        "gguf": "TEXT NOT NULL DEFAULT ''",
+        "fault_detail": "TEXT NOT NULL DEFAULT ''",
     })
     conn.commit()
     return conn

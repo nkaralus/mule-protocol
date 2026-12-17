@@ -39,6 +39,10 @@ def is_production_model(model_name: str, kind: str = "text") -> bool:
     return not name or name.startswith(PRODUCTION_MODEL_PREFIX[kind])
 
 
+def one_line(text: object, limit: int = 160) -> str:
+    return " ".join(str(text or "").split())[:limit]
+
+
 def record_branch_event(
     *,
     tool_branch: str,
@@ -54,14 +58,22 @@ def record_branch_event(
     db_path: Path = RAG2_DB_PATH,
     forced_rate_source: str = "",
     model_name: str = "",
+    gguf: str = "",
+    fault_detail: str = "",
 ) -> None:
+    # defence in depth: a named non-production model can never land in a routing tier, whatever the caller passed
+    kind = "vision" if ai_family == "local_gemma" else "text"
+    if model_name and model_tier != "frontier_reference" and not is_production_model(model_name, kind):
+        model_tier = EXTERNAL_LAB_TIER
+        if ai_family in ("local_qwen", "local_gemma"):
+            ai_family = EXTERNAL_LAB_TIER
     conn = ensure_rag2_db(db_path)
     try:
         conn.execute(
             """INSERT INTO branch_telemetry
                (timestamp, session_id, tool_branch, ai_family, model_tier, rung,
-                pass_at_1, retry_count, latency_ms, error_code, gbnf_forced_token_rate, forced_rate_source, model_name)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                pass_at_1, retry_count, latency_ms, error_code, gbnf_forced_token_rate, forced_rate_source, model_name, gguf, fault_detail)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 datetime.now(timezone.utc).isoformat(),
                 session_id,
@@ -76,6 +88,8 @@ def record_branch_event(
                 float(gbnf_forced_token_rate or 0.0),
                 str(forced_rate_source or ""),
                 str(model_name or ""),
+                str(gguf or ""),
+                one_line(fault_detail),
             ),
         )
         conn.commit()

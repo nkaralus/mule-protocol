@@ -130,7 +130,7 @@ def compile_branch_policy(
                       SUM(CASE WHEN COALESCE(forced_rate_source,'') = 'not_applicable' THEN 1 ELSE 0 END), COUNT(*)
                FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY tool_branch ORDER BY timestamp DESC, id DESC) AS rn
                      FROM branch_telemetry
-                     WHERE COALESCE(model_tier, '') NOT IN ('frontier_reference', 'external_lab') AND timestamp >= ?)
+                     WHERE COALESCE(model_tier, '') NOT IN ('frontier_reference', 'external_lab') AND COALESCE(ai_family, '') != 'external_lab' AND timestamp >= ?)
                WHERE (? = 0 OR rn <= ?) GROUP BY tool_branch""",
             (since, window, window),
         ).fetchall():

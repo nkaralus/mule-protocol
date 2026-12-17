@@ -254,7 +254,7 @@ def test_log_tail_per_repo_non_banner_lines_and_research_digest(tmp_path: Path) 
     res.mkdir()
     (res / "morning_research_digest.md").write_text("# Research\nfindings here", encoding="utf-8")
     text = D.log_tail_section(tmp_path / "missing_rd.md", logs, 5, repo_names=["fluid-combat-movement", "ghost-repo"], research_dirs=[res])
-    assert "repo log fluid-combat-movement <- a.log (last 10 non-banner lines):" in text
+    assert "repo log fluid-combat-movement <- a.log (mtime " in text and "last 10 non-banner lines):" in text
     assert "step 14" in text and "step 5" in text and "step 4" not in text.split("forge log")[0] and "Windows PowerShell transcript" not in text.split("forge log")[0]
     assert "repo log ghost-repo: no log mentions it" in text
     assert "research digest morning_research_digest.md" in text and "findings here" in text and "latest_rd.md: not present" not in text
@@ -293,3 +293,44 @@ def test_gpu_top_processes_is_cached_for_a_few_seconds(monkeypatch) -> None:
     assert D.gpu_top_processes() == "top#1" and D.gpu_top_processes() == "top#1" and n["calls"] == 1
     monkeypatch.setitem(D._GPU_CACHE, "at", D._GPU_CACHE["at"] - D.GPU_CACHE_S - 1)  # expire
     assert D.gpu_top_processes() == "top#2"
+
+
+def test_digest_forensics_reads_persisted_model_gguf_and_fault_detail_with_legacy_fallback(env) -> None:
+    import sqlite3
+    conn = sqlite3.connect(env["db_path"])
+    conn.execute("INSERT INTO branch_telemetry (timestamp,session_id,tool_branch,ai_family,model_tier,pass_at_1,error_code,model_name,gguf,fault_detail) "
+                 "VALUES ('2026-12-17T11:00:00','run-new','studio_build.mesh_mirror','local_qwen','q1_adapter',0.0,'CONTRACT','qwen-forge-v1-Q4_K_M','qwen-forge-v1-Q4_K_M.gguf','CONTRACT: bad axis')")
+    conn.execute("INSERT INTO branch_telemetry (timestamp,session_id,tool_branch,ai_family,model_tier,pass_at_1,error_code) "
+                 "VALUES ('2026-12-17T10:00:00','run-old','studio_build.compile_geo','local_qwen','q1_adapter',0.0,'SCHEMA')")
+    conn.commit()
+    conn.close()
+    text = D.telemetry_section(env["db_path"], env["content_log_dir"])
+    assert "sb.mesh_mirror | run_id=run-new | model=local_qwen/qwen-forge-v1-Q4_K_M [qwen-forge-v1-Q4_K_M.gguf] | CONTRACT: CONTRACT: bad axis" in text
+    assert "sb.compile_geo | run_id=run-old | model=local_qwen/q1_adapter | SCHEMA: no fault_detail recorded" in text   # legacy row falls back cleanly
+
+
+def test_repo_log_matching_newest_first_skips_typo_banner_only_and_matches_paths(tmp_path: Path) -> None:
+    import os
+    banner = ["**********************", "Windows PowerShell transcript start", "Start time: 2026", "Username: x"]
+    logs = tmp_path / "logs"
+    logs.mkdir()
+
+    def mk(name: str, body: list, mtime: int) -> None:
+        p = logs / name
+        p.write_text("\n".join(banner + body), encoding="utf-8")
+        os.utime(p, (mtime, mtime))
+    mk("old.log", ["PS C:\\Users\\x\\mule-protocol> git status", "old session output"], 1000)
+    mk("new.log", ["PS C:\\Users\\x\\mule-protocol> git log", "NEW session output", "Forge log: C:\\Users\\x\\.forge_logs\\new.log"], 2000)
+    mk("typo.log", ["PS C:\\Users\\x\\bedrock-settlement-runtime> claide",
+                    "claide : The term 'claide' is not recognized as the name of a cmdlet, function, script file,",
+                    "At line:1 char:1", "+ claide", "    + CategoryInfo          : ObjectNotFound: (claide:String) [], CommandNotFoundException",
+                    "PS C:\\Users\\x\\bedrock-settlement-runtime> claude"], 3000)
+    mk("banner_only.log", [], 4000)
+    mk("settle_real.log", ["PS C:\\Users\\x\\bedrock-settlement-runtime> pytest", "12 passed"], 500)
+    mk("forge2.log", ["cwd = C:\\Users\\x\\bedrock-forge-2", "forge-2 work"], 600)
+    mk("lookalike.log", ["see mule-protocol-old for details"], 5000)   # not the repo folder: must not match
+    text = "\n".join(D._repo_log_tails(logs, ["mule-protocol", "bedrock-settlement-runtime", "bedrock-forge-2", "ghost"]))
+    assert "repo log mule-protocol <- new.log" in text and "NEW session output" in text and "old session output" not in text
+    assert "repo log bedrock-settlement-runtime <- settle_real.log" in text and "claide" not in text      # typo transcript skipped despite newer mtime
+    assert "repo log bedrock-forge-2 <- forge2.log" in text and "forge-2 work" in text
+    assert "repo log ghost: no log mentions it" in text and "banner_only" not in text and "lookalike" not in text
