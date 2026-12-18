@@ -71,3 +71,14 @@ def test_smelt_all_with_scratch_db_never_writes_live_routing(tmp_path, monkeypat
     smelt.smelt_all(scrapyard_dir=sdir, usage_log_path=tmp_path / "none.jsonl", db_path=tmp_path / "rag.sqlite")
     assert seen["out_paths"] == [tmp_path / "branch_routing.json"]
     assert (tmp_path / "branch_routing.json").is_file()
+
+
+def test_smelt_all_pins_policy_window_to_12(tmp_path, monkeypatch):
+    from mule_protocol import branch_policy, smelt
+
+    seen = {}
+    monkeypatch.setattr(branch_policy, "compile_branch_policy", lambda **kw: seen.update(kw) or {})
+    sdir = tmp_path / "s"
+    sdir.mkdir()
+    smelt.smelt_all(scrapyard_dir=sdir, usage_log_path=tmp_path / "none.jsonl", db_path=tmp_path / "rag.sqlite")
+    assert seen["window"] == 12 == smelt.SMELT_POLICY_WINDOW != branch_policy.DEFAULT_WINDOW

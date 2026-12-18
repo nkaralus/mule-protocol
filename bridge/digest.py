@@ -409,7 +409,7 @@ def telemetry_section(db_path: Path, content_log_dir: Path) -> str:
                                 COUNT(*) OVER (PARTITION BY tool_branch, ai_family, model_tier) AS n,
                                 AVG(pass_at_1) OVER (PARTITION BY tool_branch, ai_family, model_tier) AS avg_p1
                          FROM branch_telemetry WHERE model_tier != 'frontier_reference' AND tool_branch NOT LIKE 'mcp_tool_contracts:%') t
-                   WHERE rn = 1 ORDER BY timestamp DESC, tool_branch LIMIT 24"""
+                   WHERE rn = 1 ORDER BY (model_tier = 'external_lab'), timestamp DESC, tool_branch LIMIT 24"""
             ).fetchall()
             ref = conn.execute(
                 """SELECT tool_branch, timestamp, pass_at_1 FROM branch_telemetry WHERE model_tier = 'frontier_reference'

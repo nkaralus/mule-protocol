@@ -349,3 +349,15 @@ def test_digest_forensics_lists_production_failures_before_external_lab_rows(env
     prod = text.index("run_id=prod-run")
     note = text.index("external_lab (never routed): 8 (branch, run) groups")
     assert prod < note and text.count("run_id=lab-") == 2 and "run_id=lab-7" in text   # newest 2 lab rows only
+
+
+def test_telemetry_table_lists_production_rows_above_newer_external_lab_rows(env) -> None:
+    import sqlite3
+    conn = sqlite3.connect(env["db_path"])
+    sql = "INSERT INTO branch_telemetry (timestamp,session_id,tool_branch,ai_family,model_tier,pass_at_1,error_code) VALUES (?,?,?,?,?,0.0,'CONTRACT')"
+    conn.execute(sql, ("2026-12-17T20:00:00", "lab-run", "studio_build.lab_branch", "external_lab", "external_lab"))
+    conn.execute(sql, ("2026-12-17T10:00:00", "prod-run", "studio_build.prod_branch", "local_qwen", "q1_adapter"))
+    conn.commit()
+    conn.close()
+    text = D.telemetry_section(env["db_path"], env["content_log_dir"])
+    assert text.index("sb.prod_branch | local_qwen") < text.index("sb.lab_branch | external_lab")

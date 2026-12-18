@@ -785,6 +785,9 @@ def refinery_summary(db_path: Path = RAG2_DB_PATH, limit: int = 25) -> Dict[str,
     }
 
 
+SMELT_POLICY_WINDOW = 12  # rolling window smelt_all() compiles the branch policy with (matches the reviewed data/branch_routing.json)
+
+
 def smelt_all(
     *,
     scrapyard_dir: Optional[Path] = None,
@@ -806,7 +809,9 @@ def smelt_all(
         from mule_protocol.branch_policy import compile_branch_policy
         # a non-default (test / scratch) DB must never overwrite the live data/ or bedrock-forge-2/data routing files
         scratch = Path(db_path).resolve() != Path(RAG2_DB_PATH).resolve()
-        compile_branch_policy(db_path=db_path, out_paths=[Path(db_path).with_name("branch_routing.json")] if scratch else None)
+        # pinned: the default window (20) once clobbered the reviewed window=12 routing (9b21d55) after a smelt run
+        compile_branch_policy(db_path=db_path, window=SMELT_POLICY_WINDOW,
+                              out_paths=[Path(db_path).with_name("branch_routing.json")] if scratch else None)
     except Exception:
         pass
     summary = refinery_summary(db_path=db_path)
