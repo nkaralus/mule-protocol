@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "updated_at": "2026-12-17T15:11:55.512250+00:00",
+  "updated_at": "2026-12-18T00:15:53.319788+00:00",
   "window": 12,
   "since_ts": null,
   "routing": {
@@ -240,15 +240,11 @@
       "gbnf_forced_token_rate_hf_estimate": 0.0
     },
     "studio_build.compile_geo": {
-      "quadrant": "Q3",
-      "mode": "frontier_escalate",
-      "rung": 2,
-      "weight_multiplier": 1.25,
-      "boost_counterfactual": true,
-      "temper_proposal": true,
-      "min_samples": 10,
-      "sample_count": 13,
-      "pass_at_1": 0.0769,
+      "quadrant": "Q1",
+      "mode": "local_locked",
+      "rung": 1,
+      "weight_multiplier": 1.0,
+      "pass_at_1": 1.0,
       "gbnf_forced_token_rate": 0.0,
       "calls": 13,
       "forced_rate_basis": "llama_cpp_gbnf"
@@ -392,6 +388,7 @@
     "studio_build.anim_controller_graph",
     "studio_build.anim_keyframe_track",
     "studio_build.anim_procedural_cycle",
+    "studio_build.compile_geo",
     "studio_build.compile_geo_archetype",
     "studio_build.compile_geo_part",
     "studio_build.mesh_auto_uv",
@@ -401,8 +398,7 @@
     "studio_build.paint_pbr"
   ],
   "frontier_escalate": [
-    "render_rig_views",
-    "studio_build.compile_geo"
+    "render_rig_views"
   ],
   "clamp_proposals_path": "C:\\Users\\Nkara\\mule-protocol\\data\\branch_clamp_proposals.json"
 }
